@@ -1,0 +1,496 @@
+"""IMPERIUM — o médico que MORA na conta do cliente (job do Cloud Run).
+
+Sem argumento: ronda automática (examina e conserta sozinho).
+Com `comando=<b64> assinatura=<b64>`: comando manual — só executa se o porteiro aprovar (passkey de um dev).
+Política = a mesma provada (medico.decidir). Credenciais: só as do cliente, lidas do cofre DELE pela identidade
+do job. A IMCORPTEC não vê senha nem dado: só o veredito no registro.
+Memória (marca de verde, nonces, modelo do serviço) fica no armazenamento do cliente, fora do banco.
+"""
+import base64
+import datetime as dt
+import hashlib
+import json
+import os
+import secrets
+import sys
+import time
+import urllib.error
+import urllib.request
+
+import gcp_rest as G
+import politica
+import porteiro as PORT
+import psycopg
+from psycopg import sql
+
+BUCKET = os.environ["BUCKET"]
+CLIENTE = os.environ.get("CLIENTE", "acme")
+SERVICO = f"central-{CLIENTE}"
+DB, PAPEL = f"t_{CLIENTE}", f"app_{CLIENTE}"
+NEON = "https://console.neon.tech/api/v2"
+GUARDAR, MARGEM = 3, 600
+
+
+def diario(evento, **d):  # vai para o registro do cliente; o job não tem permissão de apagar registro
+    print("DIARIO " + json.dumps({"t": round(time.time(), 1), "cliente": CLIENTE, "evento": evento, **d},
+                                 ensure_ascii=False), flush=True)
+
+
+# ───────── memória fora do banco ─────────
+def mem_ler(obj):
+    d, g = G.ler(BUCKET, obj)
+    return (json.loads(d) if d else None), g
+
+
+def mem_gravar(obj, valor):
+    _, g = G.ler(BUCKET, obj)
+    assert G.gravar_se(BUCKET, obj, json.dumps(valor).encode(), g), f"{obj} mudou durante a gravação"
+
+
+class MemoriaGcs:
+    def usar_nonce(self, nonce):
+        return G.criar_se_novo(BUCKET, f"nonce/{nonce}", b"1")
+
+    def contador(self, cid):
+        v, _ = mem_ler(f"contador/{cid}")
+        return v
+
+    def gravar_contador(self, cid, n):
+        mem_gravar(f"contador/{cid}", n)
+
+
+# ───────── Neon (conta do cliente) ─────────
+def neon(metodo, caminho, corpo=None):
+    for i in range(4):
+        r = urllib.request.Request(NEON + caminho, method=metodo,
+                                   data=None if corpo is None else json.dumps(corpo).encode(),
+                                   headers={"Authorization": f"Bearer {G.segredo('neon-api')}",
+                                            "Content-Type": "application/json", "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                t = resp.read()
+                return json.loads(t) if t else {}
+        except urllib.error.HTTPError as e:
+            if e.code in (423, 429) or e.code >= 500:
+                time.sleep(2 * (i + 1))
+                continue
+            raise G.ErroGcp(e.code, e.read().decode(errors="replace")) from None
+    raise G.ErroGcp(0, "Neon sem resposta")
+
+
+def projeto_neon():
+    v, _ = mem_ler("config/neon.json")
+    return v["projeto"]
+
+
+def np(caminho="", metodo="GET", corpo=None):
+    return neon(metodo, f"/projects/{projeto_neon()}{caminho}", corpo)
+
+
+def esperar_ops(ops):
+    for op in ops:
+        for _ in range(180):
+            st = np(f"/operations/{op['id']}")["operation"]["status"]
+            if st == "finished":
+                break
+            assert st not in ("failed", "error", "cancelled"), f"operação Neon {st}"
+            time.sleep(1)
+
+
+def branch_padrao():
+    return next(b for b in np("/branches")["branches"] if b.get("default"))
+
+
+def carimbo():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S%f")[:17]
+
+
+def limpar(manter=GUARDAR):
+    while True:
+        todas = np("/branches")["branches"]
+        nossas = sorted((b for b in todas if b["name"].startswith(("foto-", "antes-"))),
+                        key=lambda b: b["name"].split("-", 1)[1])
+        if len(nossas) <= manter:
+            return
+        pais = {b.get("parent_id") for b in todas}
+        prot = {b["id"] for b in nossas[len(nossas) - manter:]} if manter else set()
+        folha = next((b for b in nossas if b["id"] not in pais and b["id"] not in prot), None)
+        assert folha is not None, "nenhuma folha apagável"
+        esperar_ops(np(f"/branches/{folha['id']}", "DELETE").get("operations", []))
+
+
+# ───────── conexões ─────────
+def adm():
+    return psycopg.connect(**(psycopg.conninfo.conninfo_to_dict(G.segredo("neon-admin")) | {"dbname": DB}),
+                           autocommit=True, connect_timeout=10)
+
+
+def tentar(f, n=3):
+    for i in range(n):
+        try:
+            return f()
+        except Exception:  # noqa: BLE001
+            time.sleep(1.5 * (i + 1))
+    return None
+
+
+def http(caminho, metodo="GET", corpo=None, cab=None, timeout=20):
+    url = (G.servico(SERVICO) or {}).get("uri")
+    if not url:
+        raise ConnectionError("serviço não existe")
+    r = urllib.request.Request(url + caminho, method=metodo,
+                               data=None if corpo is None else json.dumps(corpo).encode(),
+                               headers={"X-Serverless-Authorization": f"Bearer {G.id_token(url)}", **(cab or {})})
+    try:
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return e.code, {}
+
+
+def ponta_a_ponta():
+    v = json.loads(G.segredo(f"{CLIENTE}-vigia"))
+    s, r = http("/login", "POST", v)
+    if s != 200:
+        return False, False
+    s2, r2 = http("/buscar?q=", cab={"Authorization": f"Bearer {r['token']}"})
+    return True, s2 == 200 and bool(r2.get("lancamentos"))
+
+
+# ───────── marca de verde (só hashes/contagens: nenhum dado do cliente sai daqui) ─────────
+def impressao(c, ate):
+    hu, hl = hashlib.sha256(), hashlib.sha256()
+    for l in c.execute("SELECT login, sal, hash FROM usuarios ORDER BY login"):
+        hu.update(repr(l).encode())
+    for l in c.execute("SELECT id, descricao, valor_centavos FROM lancamentos WHERE id <= %s ORDER BY id", (ate,)):
+        hl.update(repr(l).encode())
+    return hu.hexdigest(), hl.hexdigest()
+
+
+def marcar_verde():
+    with adm() as c:
+        mx = c.execute("SELECT coalesce(max(id),0) FROM lancamentos").fetchone()[0]
+        hu, hl = impressao(c, mx)
+        agora = c.execute("SELECT now()").fetchone()[0]
+    mem_gravar(f"estado/{CLIENTE}.json", {"max_id": mx, "h_usuarios": hu, "h_prefixo": hl,
+                                          "ultimo_verde": agora.astimezone(dt.timezone.utc).isoformat(),
+                                          "revisao_boa": G.revisao_servindo(SERVICO)})
+
+
+# ───────── exames ─────────
+class Inconclusivo(Exception):
+    pass
+
+
+def examinar():
+    try:
+        np()
+    except G.ErroGcp as e:
+        if e.status in (401, 402, 403, 404):
+            return {"cobranca"}
+        raise Inconclusivo(str(e)) from None
+    marca, _ = mem_ler(f"estado/{CLIENTE}.json")
+    if marca is None:
+        raise Inconclusivo("sem marca de verde (instalação incompleta)")
+    c = tentar(adm)
+    if c is None:
+        return {"banco", "dados", "credencial", "vigia"}
+    v = set()
+    with c:
+        try:
+            atual = c.execute("SELECT coalesce(max(id),0) FROM lancamentos").fetchone()[0]
+            if atual < marca["max_id"] or impressao(c, marca["max_id"]) != (marca["h_usuarios"], marca["h_prefixo"]):
+                v.add("dados")
+        except Exception:  # noqa: BLE001
+            v.add("dados")
+    app = tentar(lambda: psycopg.connect(G.segredo(f"{CLIENTE}-db"), connect_timeout=10), 2)
+    if app is None:
+        v.add("credencial")
+    else:
+        app.close()
+    if G.servico(SERVICO) is None:
+        return v | {"servico", "container", "versao", "vigia"}
+    vivo = any(tentar(lambda: http("/saude/vivo")[0] == 200, 1) for _ in range(2))
+    if not vivo:
+        return v | {"container", "versao", "vigia"}
+    login, busca = tentar(ponta_a_ponta, 1) or (False, False)
+    if not login:
+        v |= {"versao", "vigia"}
+    elif not busca:
+        v.add("vigia")
+    return v
+
+
+# ───────── remédios ─────────
+def modelo():
+    m, _ = mem_ler(f"config/{SERVICO}.json")
+    return m
+
+
+def foto(acoes):
+    nome = "foto-" + carimbo()
+    esperar_ops(np("/branches", "POST", {"branch": {"parent_id": branch_padrao()["id"], "name": nome}})
+                .get("operations", []))
+    acoes.append("FOTO")
+    diario("FOTO", branch=nome)
+
+
+def voltar_foto(acoes):
+    marca, _ = mem_ler(f"estado/{CLIENTE}.json")
+    janela = np()["project"]["history_retention_seconds"]
+    if time.time() - dt.datetime.fromisoformat(marca["ultimo_verde"]).timestamp() > janela - MARGEM:
+        diario("RECUSA", motivo="última hora boa fora da janela")
+        return "ESPECIALISTA"
+    b, nome = branch_padrao(), "antes-" + carimbo()
+    esperar_ops(np(f"/branches/{b['id']}/restore", "POST", {"source_branch_id": b["id"],
+                   "source_timestamp": marca["ultimo_verde"], "preserve_under_name": nome}).get("operations", []))
+    acoes += ["FOTO", "VOLTAR_FOTO"]
+    diario("VOLTAR_FOTO", para=marca["ultimo_verde"], backup=nome)
+    limpar()
+
+
+def trocar_senha(acoes):
+    foto(acoes)
+    nova = secrets.token_urlsafe(24)  # nasce aqui dentro e só vai para o cofre do cliente
+    info = psycopg.conninfo.conninfo_to_dict(G.segredo("neon-admin")) | {
+        "dbname": DB, "user": PAPEL, "password": nova, "sslmode": "require"}
+    G.segredo_novo(f"{CLIENTE}-db", psycopg.conninfo.make_conninfo(**info))  # cofre primeiro
+    with adm() as c:
+        c.execute(sql.SQL("ALTER ROLE {} PASSWORD {}").format(sql.Identifier(PAPEL), sql.Literal(nova)))
+    G.implantar(SERVICO, modelo(), {"REINICIO": carimbo()})  # o container só lê o segredo ao nascer
+    acoes += ["TROCAR_SENHA", "PUBLICOU_SEGREDO"]
+    diario("TROCAR_SENHA")
+    limpar()
+
+
+def reconstruir(acoes):
+    G.implantar(SERVICO, modelo())
+    acoes.append("RECONSTRUIR")
+    diario("RECONSTRUIR")
+
+
+def reiniciar(acoes):
+    G.implantar(SERVICO, modelo(), {"REINICIO": carimbo()})
+    acoes.append("REINICIAR")
+    diario("REINICIAR")
+
+
+def voltar_versao(acoes):
+    marca, _ = mem_ler(f"estado/{CLIENTE}.json")
+    if marca.get("revisao_boa") == G.revisao_servindo(SERVICO):
+        # a versão boa JÁ está no ar: voltar não muda nada (loop real achado na bateria). O que sobra é
+        # instância velha (ex.: segredo antigo em memória) → reiniciar cria instâncias novas.
+        diario("VOLTAR_VERSAO_VIROU_REINICIAR", revisao=marca.get("revisao_boa"))
+        return reiniciar(acoes)
+    try:
+        G.trafego_para(SERVICO, marca["revisao_boa"])
+        acoes.append("VOLTAR_VERSAO")
+        diario("VOLTAR_VERSAO", para=marca["revisao_boa"])
+    except G.ErroGcp:
+        reconstruir(acoes)
+
+
+REMEDIOS = {"VOLTAR_FOTO": voltar_foto, "TROCAR_SENHA": trocar_senha, "RECONSTRUIR": reconstruir,
+            "REINICIAR": reiniciar, "VOLTAR_VERSAO": voltar_versao}
+
+
+ULTIMOS_VERMELHOS = set()  # nomes de exames (sem dado) para o veredito
+
+
+def consertar(max_passos=8):
+    acoes = []
+    for _ in range(max_passos):
+        try:
+            v = examinar()
+        except Inconclusivo as e:
+            diario("SEM_EXAME", motivo=str(e)[:200])
+            return "SEM_EXAME", acoes
+        d = politica.decidir(frozenset(v))
+        ULTIMOS_VERMELHOS.clear()
+        ULTIMOS_VERMELHOS.update(v)
+        diario("EXAME", vermelhos=sorted(v), decisao=d)
+        if d == "RESOLVIDO":
+            marcar_verde()
+            return d, acoes
+        if d in politica.TERMINAIS:
+            return d, acoes
+        try:
+            if REMEDIOS[d](acoes) == "ESPECIALISTA":
+                return "ESPECIALISTA", acoes
+        except Exception as e:  # noqa: BLE001 — remédio que falha não pode derrubar o médico: registra e para
+            diario("REMEDIO_FALHOU", remedio=d, erro=f"{type(e).__name__}: {str(e)[:300]}")
+            return "ESPECIALISTA", acoes
+    diario("LOOP")
+    return "ESPECIALISTA", acoes
+
+
+# ───────── comando manual (passkey) ─────────
+ACAO_REMEDIO = {"reconstruir": "RECONSTRUIR", "reiniciar": "REINICIAR", "voltar_versao": "VOLTAR_VERSAO",
+                "voltar_foto": "VOLTAR_FOTO", "trocar_senha": "TROCAR_SENHA"}
+
+
+CAIXA = os.environ.get("CAIXA", "")  # caixa de entrada: o operador só DEPOSITA (não lê, não apaga)
+
+
+def processar_caixa(limite=5):
+    """Comandos depositados pela cabine. Cada um é conferido pelo porteiro e apagado depois, aceito ou não."""
+    feitos = []
+    for nome, tamanho in G.listar(CAIXA, "cmd/", limite) if CAIXA else []:
+        try:
+            dados, _ = G.ler(CAIXA, nome)
+            assert tamanho <= 8192, "grande demais"
+            pedido = json.loads(dados)
+            feitos.append(comando_manual(pedido["comando"], pedido["assinatura"]))
+        except Exception as e:  # noqa: BLE001
+            diario("COMANDO_RECUSADO", motivo=f"malformado: {type(e).__name__}")
+            recibo({}, "RECUSADO", f"malformado ({type(e).__name__})")
+            feitos.append(("RECUSADO", [f"comando recusado: malformado ({type(e).__name__})"]))
+        finally:
+            G.apagar(CAIXA, nome)
+    return feitos
+
+
+def recibo(cmd, resultado, motivo):
+    """Resposta permanente e assinada a CADA comando, no mural (o IMPERIUM lista e confere). Falhar aqui não
+    pode impedir o remédio: fica registrado no diário do cliente."""
+    import veredito as VER
+    try:
+        env = VER.assinar_recibo(G.segredo("medico-chave"), CLIENTE, int(time.time()), cmd.get("acao", "?"),
+                                 cmd.get("nonce", "?"), resultado, motivo)
+        assert G.criar_se_novo(MURAL, VER.nome_recente_primeiro("recibos/", time.time_ns()), json.dumps(env).encode())
+    except Exception as e:  # noqa: BLE001
+        diario("RECIBO_FALHOU", erro=type(e).__name__)
+
+
+def _lido(cmd_b64):  # só para o recibo dizer QUAL comando foi recusado; a decisão é do porteiro
+    try:
+        c = json.loads(base64.urlsafe_b64decode(cmd_b64))
+        return c if isinstance(c, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def comando_manual(cmd_b64, ass_b64):
+    cfg = json.loads(G.segredo("imperium-chaves"))
+    p = PORT.Porteiro(CLIENTE, cfg["chaves"], cfg["rp_id"], cfg["origem"], memoria=MemoriaGcs())
+    p.revogadas = set(cfg.get("revogadas", []))
+    try:
+        cmd = p.verificar(base64.urlsafe_b64decode(cmd_b64), json.loads(base64.urlsafe_b64decode(ass_b64)),
+                          int(time.time()))
+    except PORT.Recusa as e:
+        diario("COMANDO_RECUSADO", motivo=str(e))
+        recibo(_lido(cmd_b64), "RECUSADO", str(e))
+        return "RECUSADO", [f"comando recusado: {e}"]
+    # O Touch ID mostra o site, não o comando: uma cabine invadida pode pedir a digital para "voltar_foto"
+    # mostrando "reiniciar". Por isso comando DESTRUTIVO só passa se os exames do próprio médico mostram o sintoma.
+    sintoma = {"voltar_foto": "dados", "trocar_senha": "credencial"}.get(cmd["acao"])
+    if sintoma:
+        try:
+            vermelhos = examinar()
+        except Inconclusivo:
+            vermelhos = set()
+        if sintoma not in vermelhos:
+            motivo = f"{cmd['acao']} sem sintoma ({sintoma} está verde)"
+            diario("COMANDO_RECUSADO", motivo=motivo)
+            recibo(cmd, "RECUSADO", motivo)
+            return "RECUSADO", [f"comando recusado: {motivo}"]
+    diario("COMANDO_ACEITO", acao=cmd["acao"], nonce=cmd["nonce"])
+    d = "ERRO"
+    try:
+        if cmd["acao"] == "consertar":
+            d, depois = consertar()
+            return d, ["comando aceito: consertar"] + depois
+        acoes = [f"comando aceito: {cmd['acao']}"]
+        REMEDIOS[ACAO_REMEDIO[cmd["acao"]]](acoes)
+        d, depois = consertar()  # depois do remédio pedido, examina e confirma
+        return d, acoes + depois
+    finally:
+        recibo(cmd, "ACEITO", f"executado; cliente ficou {d}")
+
+
+# ───────── trava: duas rondas nunca consertam ao mesmo tempo ─────────
+TRAVA, VALIDADE_TRAVA = "trava/ronda", 900
+
+
+def pegar_trava():
+    """Devolve um token se pegou a trava; None se outra ronda viva está trabalhando. Atômico no armazenamento."""
+    tok = secrets.token_hex(8)
+    corpo = json.dumps({"token": tok, "ate": time.time() + VALIDADE_TRAVA}).encode()
+    if G.criar_se_novo(BUCKET, TRAVA, corpo):
+        return tok
+    atual, ger = G.ler(BUCKET, TRAVA)
+    if atual is not None and json.loads(atual)["ate"] > time.time():
+        return None  # outra ronda está viva
+    return tok if G.gravar_se(BUCKET, TRAVA, corpo, ger) else None  # trava vencida: assume (ou perde a corrida)
+
+
+def soltar_trava(tok):
+    atual, _ = G.ler(BUCKET, TRAVA)
+    if atual is not None and json.loads(atual)["token"] == tok:
+        G.apagar(BUCKET, TRAVA)
+
+
+# ───────── veredito assinado no mural (o IMPERIUM só lê e confere) ─────────
+MURAL = os.environ.get("MURAL", "")
+
+
+def publicar_veredito(desfecho, vermelhos, acoes):
+    import veredito as VER
+    est, _ = mem_ler(f"veredito/{CLIENTE}.json")
+    seq, anterior = (est["seq"] + 1, est["hash"]) if est else (1, "0" * 64)
+    env = VER.assinar(G.segredo("medico-chave"), CLIENTE, seq, int(time.time()), desfecho, vermelhos, acoes, anterior)
+    for _ in range(3):  # gravação que falha NÃO pode passar em silêncio nem avançar a numeração
+        if G.gravar_se(MURAL, f"{CLIENTE}.json", json.dumps(env).encode(), G.ler(MURAL, f"{CLIENTE}.json")[1]):
+            break
+        time.sleep(3)
+    else:
+        diario("VEREDITO_FALHOU", seq=seq)  # o IMPERIUM verá o silêncio e acusará "mudo"
+        return
+    mem_gravar(f"veredito/{CLIENTE}.json", {"seq": seq, "hash": VER.hash_corpo(env["corpo"].encode())})
+    diario("VEREDITO", seq=seq, desfecho=desfecho)
+
+
+def preparar():
+    """Só na instalação (argumento = só o dono passa). Esquema do banco vem do arquivo da casa; a chave de
+    assinatura NASCE AQUI, dentro da conta do cliente: a privada nunca passa nem pelo instalador."""
+    sql, _ = G.ler(BUCKET, "config/preparar.sql")
+    assert sql, "config/preparar.sql ausente"
+    with adm() as c:
+        c.execute(sql.decode())
+    import veredito as VER
+    vers = G.req("GET", f"{G.SM}/projects/{G.PROJETO}/secrets/medico-chave/versions").get("versions", [])
+    if not vers:  # SÓ cofre vazio gera; erro de leitura não pode trocar a chave em silêncio (cabine acusaria falso)
+        priv, pub = VER.nova_chave()
+        G.segredo_novo("medico-chave", priv)
+        G.criar_se_novo(MURAL, "chave_publica.pem", pub.encode())
+        del priv
+    diario("PREPARADO")
+
+
+if __name__ == "__main__":
+    t0 = time.time()
+    if sys.argv[1:] == ["preparar"]:
+        preparar()
+        desfecho, acoes, manuais = "PREPARADO", [], []
+    elif sys.argv[1:] == ["marcar"]:  # só a instalação (dono da conta) consegue passar argumento
+        marcar_verde()
+        desfecho, acoes, manuais = "MARCADO", [], []
+    else:
+        tok = pegar_trava()
+        if tok is None:
+            diario("RONDA_PULADA", motivo="outra ronda está trabalhando")
+            desfecho, acoes, manuais = "PULADA", [], []
+        else:
+            try:
+                manuais = processar_caixa()
+                desfecho, acoes = consertar()
+            except Exception as e:  # noqa: BLE001 — sempre deixa um RESULTADO no registro
+                diario("ERRO", erro=f"{type(e).__name__}: {str(e)[:300]}")
+                desfecho, acoes, manuais = "ESPECIALISTA", [], locals().get("manuais", [])
+            try:
+                vermelhos = [] if desfecho == "RESOLVIDO" else sorted(ULTIMOS_VERMELHOS)
+                publicar_veredito(desfecho, vermelhos, acoes + [a for m in manuais for a in m[1]])
+            finally:
+                soltar_trava(tok)
+    print("RESULTADO " + json.dumps({"desfecho": desfecho, "acoes": acoes, "manuais": manuais,
+                                     "s": round(time.time() - t0, 1)}, ensure_ascii=False), flush=True)

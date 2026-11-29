@@ -1,0 +1,17 @@
+{
+ "rp_id": "imperium-cabine-1030691447473.southamerica-east1.run.app",
+ "origem": "https://imperium-cabine-1030691447473.southamerica-east1.run.app",
+ "cabine": "cabine@imperium-cabine.iam.gserviceaccount.com",
+ "aparelhos": [
+  {
+   "quem": "GUSTAVO",
+   "cid": "nXix8laSLetHYWMxQZu_Tg",
+   "pem": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEFzMj3Hi1cldj3V6rtUS5IrZwgsqe35fl3Gx4rJQD\nMCyDEGOHZG/Uj7GS8uAXlonKw+hudkpmatGBkZUg8pZk5A==\n-----END PUBLIC KEY-----\n"
+  },
+  {
+   "quem": "GUSTAVO",
+   "cid": "yHWfpwcPK1u2zgMPK24w_w",
+   "pem": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEUd7FIRLsDD8H3gm908E4IWoVRqWAm52xfKTrSU2V\n1tlfYedCqr5sFolYcx8Zmlpj0RXa5DFetbnNPiiYVz1/HQ==\n-----END PUBLIC KEY-----\n"
+  }
+ ]
+}
