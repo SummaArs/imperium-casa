@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 
 ACOES = {"consertar", "reconstruir", "reiniciar", "voltar_versao", "voltar_foto", "trocar_senha", "atualizar", "licenca",
-         "aparelho", "revogar", "cuidado"}
+         "aparelho", "revogar", "cuidado", "desacoplar"}
 CAMPOS = ("acao", "cliente", "emitido", "expira", "nonce")
 # "atualizar" (publicar versão nova) leva EXATAMENTE um campo a mais: a imagem por digest (imutável). A digital
 # assina o digest: ninguém troca a imagem depois. O Medicus ainda confere que é do repositório do PRÓPRIO cliente.
@@ -39,6 +39,10 @@ JANELA_MAX = 120  # s entre emissão e validade (comando de UMA casa: a cabine d
 # na ronda (a cada 5 min). 15 min cobre 2 rondas + folga. Repetir dentro da janela não faz mal: o nonce é por casa e
 # as três ações de frota são idempotentes (aparelho já aceito, já revogado, cuidado já instalado = nada muda).
 JANELA_FROTA = 900
+# "desacoplar" (o cliente sai da tutela da IMCORPTEC) exige a digital de N aparelhos DIFERENTES no MESMO comando.
+# Três pessoas raramente estão juntas: até 3 dias para as assinaturas. Só para UMA casa (nunca "*").
+MULTI = {"desacoplar": 3}
+JANELA_MULTI = 3 * 86400
 FOLGA_RELOGIO = 30  # s de relógio adiantado tolerado
 MAX_BYTES = 4096
 
@@ -80,7 +84,8 @@ class Porteiro:
         except Exception as e:  # qualquer surpresa = recusa
             raise Recusa(f"entrada malformada: {type(e).__name__}") from None
 
-    def _verificar(self, cmd_bytes, a, agora):
+    def _ler(self, cmd_bytes, agora, multi):
+        """Valida o comando (formato canônico, cliente, ação, campos, validade). Não consome nada."""
         if not isinstance(cmd_bytes, bytes) or len(cmd_bytes) > MAX_BYTES:
             raise Recusa("tamanho")
         cmd = json.loads(cmd_bytes)
@@ -92,6 +97,8 @@ class Porteiro:
             raise Recusa("comando de outro cliente")
         if cmd["acao"] not in ACOES:
             raise Recusa("ação não permitida")
+        if (cmd["acao"] in MULTI) != multi:
+            raise Recusa("esta ação exige várias digitais" if not multi else "várias digitais só para ação que exige")
         if cmd["acao"] == "atualizar" and not (type(cmd["imagem"]) is str and IMAGEM.match(cmd["imagem"])):
             raise Recusa("imagem inválida (precisa ser por digest sha256)")
         if cmd["acao"] == "licenca" and not (type(cmd["usuarios"]) is int and 1 <= cmd["usuarios"] <= MAX_USUARIOS):
@@ -105,11 +112,15 @@ class Porteiro:
         if not all(type(cmd[k]) is int for k in ("emitido", "expira")) or type(cmd["nonce"]) is not str:
             raise Recusa("tipos")
         if not (cmd["emitido"] <= agora + FOLGA_RELOGIO and agora < cmd["expira"]
-                and 0 < cmd["expira"] - cmd["emitido"] <= (JANELA_FROTA if cmd["cliente"] == "*" else JANELA_MAX)):
+                and 0 < cmd["expira"] - cmd["emitido"] <= (JANELA_MULTI if multi else JANELA_FROTA if cmd["cliente"] == "*" else JANELA_MAX)):
             raise Recusa("fora da validade")
         if not 16 <= len(cmd["nonce"]) <= 64:
             raise Recusa("nonce")
 
+        return cmd
+
+    def _assinatura(self, cmd_bytes, a):
+        """Confere UMA assinatura WebAuthn sobre este comando. Devolve (cid, contador). Não consome nada."""
         cid = a["credencial"]
         if cid not in self.chaves or cid in self.revogadas:
             raise Recusa("chave desconhecida ou revogada")
@@ -132,6 +143,11 @@ class Porteiro:
         except InvalidSignature:
             raise Recusa("assinatura inválida") from None
 
+        return cid, contador
+
+    def _verificar(self, cmd_bytes, a, agora):
+        cmd = self._ler(cmd_bytes, agora, multi=False)
+        cid, contador = self._assinatura(cmd_bytes, a)
         anterior = self.mem.contador(cid)
         if anterior is not None and (contador or anterior) and contador <= anterior:
             raise Recusa("contador voltou (aparelho clonado?)")
@@ -139,6 +155,35 @@ class Porteiro:
             raise Recusa("comando repetido")
         self.mem.gravar_contador(cid, contador)
         return cmd
+
+    def verificar_multi(self, cmd_bytes, assinaturas, agora):
+        """Comando que exige N digitais de aparelhos DIFERENTES (ex.: desacoplar = 3). Assinatura inválida, repetida ou
+        de aparelho repetido não conta. Só passa com N válidas de N aparelhos distintos; consome o nonce UMA vez."""
+        try:
+            cmd = self._ler(cmd_bytes, agora, multi=True)
+            if not isinstance(assinaturas, list) or not 1 <= len(assinaturas) <= 10:
+                raise Recusa("lista de assinaturas inválida")
+            validas = {}
+            for a in assinaturas:
+                try:
+                    cid, contador = self._assinatura(cmd_bytes, a)
+                except Recusa:
+                    continue
+                anterior = self.mem.contador(cid)
+                if anterior is not None and (contador or anterior) and contador <= anterior:
+                    continue  # aparelho clonado não conta
+                validas[cid] = contador  # o mesmo aparelho duas vezes conta UMA
+            if len(validas) < MULTI[cmd["acao"]]:
+                raise Recusa(f"faltam digitais: {len(validas)} de {MULTI[cmd['acao']]} aparelhos diferentes")
+            if not self.mem.usar_nonce(cmd["nonce"]):
+                raise Recusa("comando repetido")
+            for cid, contador in validas.items():
+                self.mem.gravar_contador(cid, contador)
+            return cmd
+        except Recusa:
+            raise
+        except Exception as e:  # qualquer surpresa = recusa
+            raise Recusa(f"entrada malformada: {type(e).__name__}") from None
 
 
 class MemoriaSqlite:

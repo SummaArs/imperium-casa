@@ -487,7 +487,10 @@ def processar_caixa(limite=5):
             dados, _ = G.ler(CAIXA, nome)
             assert tamanho <= 8192, "grande demais"
             pedido = json.loads(dados)
-            feitos.append(comando_manual(pedido["comando"], pedido["assinatura"]))
+            if "assinaturas" in pedido:  # comando de várias digitais (ex.: desacoplar = 3 aparelhos diferentes)
+                feitos.append(comando_multi(pedido["comando"], pedido["assinaturas"]))
+            else:
+                feitos.append(comando_manual(pedido["comando"], pedido["assinatura"]))
         except Exception as e:  # noqa: BLE001
             diario("COMANDO_RECUSADO", motivo=f"malformado: {type(e).__name__}", detalhe=str(e)[:300])
             recibo({}, "RECUSADO", f"malformado ({type(e).__name__})")
@@ -495,6 +498,36 @@ def processar_caixa(limite=5):
         finally:
             G.apagar(CAIXA, nome)
     return feitos
+
+
+def comando_multi(cmd_b64, assinaturas_b64):
+    cfg = json.loads(G.segredo("imperium-chaves"))
+    p = PORT.Porteiro(CLIENTE, cfg["chaves"], cfg["rp_id"], cfg["origem"], memoria=MemoriaGcs())
+    p.revogadas = set(cfg.get("revogadas", []))
+    try:
+        cmd = p.verificar_multi(base64.urlsafe_b64decode(cmd_b64),
+                                [json.loads(base64.urlsafe_b64decode(a)) for a in assinaturas_b64], int(time.time()))
+    except PORT.Recusa as e:
+        diario("COMANDO_RECUSADO", motivo=str(e))
+        recibo(_lido(cmd_b64), "RECUSADO", str(e))
+        return "RECUSADO", [f"comando recusado: {e}"]
+    diario("COMANDO_ACEITO", acao=cmd["acao"], nonce=cmd["nonce"], digitais=PORT.MULTI[cmd["acao"]])
+    motivo = desacoplar()
+    recibo(cmd, "ACEITO", motivo)
+    return "RESOLVIDO", [motivo]
+
+
+def desacoplar():
+    """O cliente sai da tutela da IMCORPTEC (3 digitais conferidas). Todo aparelho da IMCORPTEC é revogado AQUI DENTRO:
+    nenhum pedido nosso vale mais nesta casa. O cuidado continua cuidando da casa para o cliente."""
+    cfg = json.loads(G.segredo("imperium-chaves"))
+    cfg["revogadas"] = sorted(set(cfg.get("revogadas", [])) | set(cfg["chaves"]))
+    cfg["desacoplada"] = int(time.time())
+    G.segredo_novo("imperium-chaves", json.dumps(cfg))
+    G.criar_se_novo(BUCKET, "estado/desacoplada.json", json.dumps({"em": cfg["desacoplada"]}).encode())
+    diario("DESACOPLADA", aparelhos_revogados=len(cfg["revogadas"]))
+    return (f"casa desacoplada: {len(cfg['revogadas'])} aparelho(s) da IMCORPTEC revogado(s); o cuidado continua para o "
+            "cliente. O dono tira os acessos restantes da IMCORPTEC pelo roteiro SAIR.md da casa.")
 
 
 def recibo(cmd, resultado, motivo):
