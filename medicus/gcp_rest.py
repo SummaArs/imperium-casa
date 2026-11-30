@@ -28,6 +28,27 @@ def token():
     return _tok["v"]
 
 
+_jwt_iap = {}
+
+
+def jwt_iap(url_base):
+    """JWT assinado pela PRÓPRIA conta do Medicus (API IAM Credentials signJwt), com aud = URL/* — o método que a
+    doc do IAP descreve para conta de serviço (iap/docs/authentication-howto). Validade 1 h; renova antes."""
+    cache = _jwt_iap.get(url_base)
+    if cache and time.time() < cache["exp"] - 300:
+        return cache["v"]
+    r = urllib.request.Request("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email",
+                               headers={"Metadata-Flavor": "Google"})
+    with urllib.request.urlopen(r, timeout=10) as resp:
+        sa = resp.read().decode()
+    agora = int(time.time())
+    carga = {"iss": sa, "sub": sa, "aud": url_base.rstrip("/") + "/*", "iat": agora, "exp": agora + 3600}
+    d = req("POST", f"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{sa}:signJwt",
+            {"payload": json.dumps(carga)})
+    _jwt_iap[url_base] = {"v": d["signedJwt"], "exp": agora + 3600}
+    return d["signedJwt"]
+
+
 def id_token(audiencia):
     """Token de identidade para chamar o serviço do cliente (IAM do Cloud Run)."""
     q = urllib.parse.urlencode({"audience": audiencia, "format": "full"})

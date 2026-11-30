@@ -14,9 +14,13 @@ reais ao Neon e ao container; a política (`decidir`) e a prova continuam as mes
 # ───────── o mundo (simulado aqui; real na próxima fase) ─────────
 
 CAUSAS = ("cobranca", "banco_fora", "dados_corrompidos", "senha_app",
-          "servico_perdido", "container_travado", "versao_ruim", "desconhecida")
+          "servico_perdido", "container_travado", "versao_ruim",
+          # integrações externas (Omie, Monday…): o provedor muda, e o médico também cuida disso
+          "chave_api_com_reserva", "contrato_conhecido", "chave_api_sem_reserva", "contrato_novo", "provedor_fora",
+          "desconhecida")
 
-EXAMES = ("cobranca", "banco", "dados", "credencial", "servico", "container", "versao", "vigia")
+EXAMES = ("cobranca", "banco", "dados", "credencial", "servico", "container", "versao",
+          "api_chave_reserva", "api_contrato_conhecido", "api_chave", "api_contrato", "api_fora", "vigia")
 
 # que exames cada causa deixa vermelhos (o que se enxerga de fora)
 EFEITO = {
@@ -27,6 +31,11 @@ EFEITO = {
     "servico_perdido": {"servico", "container", "versao", "vigia"},  # serviço apagado
     "container_travado": {"container", "versao", "vigia"},
     "versao_ruim": {"versao", "vigia"},
+    "chave_api_com_reserva": {"api_chave_reserva"},     # provedor recusou a chave; há reserva na Arca
+    "contrato_conhecido": {"api_contrato_conhecido"},   # formato mudou de um jeito que sabemos remapear
+    "chave_api_sem_reserva": {"api_chave"},             # chave recusada e nenhuma reserva
+    "contrato_novo": {"api_contrato"},                  # formato mudou de um jeito nunca visto
+    "provedor_fora": {"api_fora"},                      # provedor fora do ar / castigo de consumo
     "desconhecida": {"vigia"},                                # tudo verde, mas o cliente não entra
 }
 
@@ -37,6 +46,8 @@ CURA = {
     "RECONSTRUIR": {"servico_perdido", "container_travado", "versao_ruim"},
     "REINICIAR": {"container_travado"},
     "VOLTAR_VERSAO": {"versao_ruim"},
+    "RODAR_CHAVE": {"chave_api_com_reserva"},
+    "RECALIBRAR": {"contrato_conhecido"},
 }
 
 # ───────── a política (o médico) ─────────
@@ -51,9 +62,14 @@ DECISAO = {
     "servico": "RECONSTRUIR",
     "container": "REINICIAR",
     "versao": "VOLTAR_VERSAO",
+    "api_chave_reserva": "RODAR_CHAVE",      # troca para a chave reserva (Arca) e confere
+    "api_contrato_conhecido": "RECALIBRAR",  # remapeia (campo renomeado, coluna trocada) e confere com ensaio
+    "api_chave": "AVISAR_CLIENTE",           # "cole a chave nova em Configurar" — 1 colagem, qualquer um faz
+    "api_contrato": "SEGURAR",               # pausa SÓ essa integração; a fila guarda tudo; diagnóstico pronto
+    "api_fora": "AGUARDAR_PROVEDOR",         # fila durável + disjuntor: volta sozinho
     "vigia": "ESPECIALISTA",
 }
-TERMINAIS = {"AVISAR_CLIENTE", "AGUARDAR_PROVEDOR", "ESPECIALISTA"}
+TERMINAIS = {"AVISAR_CLIENTE", "AGUARDAR_PROVEDOR", "SEGURAR", "ESPECIALISTA"}
 TOCA_BANCO = {"VOLTAR_FOTO", "TROCAR_SENHA"}  # foto antes, sempre
 
 

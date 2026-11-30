@@ -24,6 +24,7 @@ REG = "southamerica-east1"  # São Paulo
 NEON = "https://console.neon.tech/api/v2"
 IMC = json.loads((AQUI / "imcorptec.json").read_text())
 TOTAL = 9
+RESP = None  # modo tela: as respostas chegam pela entrada padrão (python3 instalar.py --respostas)
 
 
 def passo(n, t):
@@ -155,7 +156,12 @@ INSERT INTO lancamentos(descricao, valor_centavos)
 """
 
 
-def perguntar(texto, padrao=None, valida=None, oculto=False):
+def perguntar(texto, padrao=None, valida=None, oculto=False, campo=None):
+    if RESP is not None:
+        v = str(RESP.get(campo) or padrao or "").strip()
+        if valida and not valida(v):
+            falha(f"falta ou não serve na tela: {campo}", "corrija na tela e clique em Tentar de novo")
+        return v
     while True:
         v = (getpass.getpass(texto) if oculto else input(texto)).strip() or (padrao or "")
         if not valida or valida(v):
@@ -164,9 +170,9 @@ def perguntar(texto, padrao=None, valida=None, oculto=False):
 
 
 def main():
-    print("═" * 60 + "\n  IMPERIUM — instalação da casa (uns 10 minutos)\n" + "═" * 60)
+    print("═" * 60 + "\n  IMPERIUM — Fundatio: a sua Domus (casa) em uns 10 minutos\n" + "═" * 60)
     nome = perguntar("Nome curto da empresa (só letras minúsculas e números, ex.: padaria): ",
-                     valida=lambda v: re.fullmatch(r"[a-z][a-z0-9]{2,14}", v) is not None)
+                     valida=lambda v: re.fullmatch(r"[a-z][a-z0-9]{2,14}", v) is not None, campo="nome")
     est = json.loads(estado_arq(nome).read_text()) if estado_arq(nome).exists() else {"nome": nome}
 
     passo(1, "projeto na sua conta Google + faturamento")
@@ -180,7 +186,10 @@ def main():
         contas = [c for c in g("billing", "accounts", "list", "--filter=open=true", js=True)]
         if not contas:
             falha("sua conta ainda não tem faturamento", "faça o passo 1 do tutorial e rode de novo")
-        if len(contas) > 1:
+        if len(contas) > 1 and RESP is not None:
+            conta = next((c for c in contas if c["name"].split("/")[-1] == RESP.get("conta")), None) or \
+                falha("escolha na tela qual conta de faturamento usar")
+        elif len(contas) > 1:
             for i, c in enumerate(contas, 1):
                 print(f"   {i}. {c['displayName']}")
             k = int(perguntar("Qual conta de faturamento usar? (número): ",
@@ -206,7 +215,7 @@ def main():
         chave = cofre_ler(pid, "neon-api").strip()
     else:
         chave = perguntar("Cole a chave do Neon (ela NÃO aparece na tela) e aperte Enter: ", oculto=True,
-                          valida=lambda v: len(v) > 20)
+                          valida=lambda v: len(v) > 20, campo="neon")
         neon(chave, "GET", "/projects?limit=1&org_id=" + urllib.parse.quote(_org(chave)))
         cofre_gravar(pid, "neon-api", chave)
     org = _org(chave)
@@ -255,7 +264,7 @@ def main():
           projeto=pid, tentativas=3)
     repo = f"{REG}-docker.pkg.dev/{pid}/imperium"
     img = {}
-    for parte in ("central", "medico"):
+    for parte in ("central", "medicus"):
         g("builds", "submit", str(AQUI / parte), f"--tag={repo}/{parte}:v1", f"--region={REG}", projeto=pid,
           tentativas=3, pausa=30)
         dig = g("artifacts", "docker", "images", "describe", f"{repo}/{parte}:v1", projeto=pid,
@@ -281,15 +290,15 @@ def main():
             "resources": {"limits": {"cpu": "1", "memory": "512Mi"}}}]}}
     print("   ok")
 
-    passo(7, "o médico: mora na sua conta e cuida de tudo sozinho")
-    medico = f"medico-{nome}@{pid}.iam.gserviceaccount.com"
-    agendador = f"agendador-{nome}@{pid}.iam.gserviceaccount.com"
-    for conta_, desc in ((f"medico-{nome}", "IMPERIUM medico"), (f"agendador-{nome}", "IMPERIUM agenda da ronda")):
+    passo(7, "o Medicus (o médico): mora na sua conta e cuida de tudo sozinho")
+    medico = f"medicus-{nome}@{pid}.iam.gserviceaccount.com"
+    agendador = f"vigilia-{nome}@{pid}.iam.gserviceaccount.com"
+    for conta_, desc in ((f"medicus-{nome}", "IMPERIUM Medicus"), (f"vigilia-{nome}", "IMPERIUM Vigilia (agenda da ronda)")):
         if g("iam", "service-accounts", "describe", f"{conta_}@{pid}.iam.gserviceaccount.com", projeto=pid,
              checar=False).returncode:
             g("iam", "service-accounts", "create", conta_, f"--display-name={desc}", projeto=pid)
     m = f"serviceAccount:{medico}"
-    memoria, caixa, mural = (f"imperium-{nome}-{num}", f"imperium-{nome}-caixa-{num}", f"imperium-{nome}-mural-{num}")
+    memoria, caixa, mural = (f"imperium-{nome}-{num}", f"imperium-{nome}-cista-{num}", f"imperium-{nome}-tabula-{num}")
     for b in (memoria, caixa, mural):
         balde(pid, b)
         papel_balde(pid, b, m, "roles/storage.objectAdmin")
@@ -308,8 +317,8 @@ def main():
       "--role=roles/artifactregistry.reader", projeto=pid, tentativas=4)
     g("iam", "service-accounts", "add-iam-policy-binding", computa, f"--member={m}",
       "--role=roles/iam.serviceAccountUser", projeto=pid, tentativas=4)
-    job = f"medico-{nome}"
-    g("run", "jobs", "deploy", job, f"--image={img['medico']}", f"--region={REG}", f"--service-account={medico}",
+    job = f"medicus-{nome}"
+    g("run", "jobs", "deploy", job, f"--image={img['medicus']}", f"--region={REG}", f"--service-account={medico}",
       f"--set-env-vars=BUCKET={memoria},CAIXA={caixa},MURAL={mural},PROJETO={pid},REGIAO={REG},CLIENTE={nome}",
       "--max-retries=0", "--task-timeout=900", "--memory=512Mi", projeto=pid, tentativas=3, pausa=20)
     print("   ok")
@@ -318,7 +327,7 @@ def main():
     print("   Aparelhos da IMCORPTEC que poderão PEDIR ações ao médico (sempre com digital):")
     for a in IMC["aparelhos"]:
         print(f"     • {a['quem']} — aparelho {a['cid'][:12]}…")
-    ok = perguntar("   Autorizar esses aparelhos? [s/n]: ", valida=lambda v: v.lower() in ("s", "n")).lower() == "s"
+    ok = perguntar("   Autorizar esses aparelhos? [s/n]: ", valida=lambda v: v.lower() in ("s", "n"), campo="aparelhos").lower() == "s"
     cofre_gravar(pid, "imperium-chaves", json.dumps({
         "rp_id": IMC["rp_id"], "origem": IMC["origem"], "revogadas": [],
         "chaves": {a["cid"]: a["pem"] for a in IMC["aparelhos"]} if ok else {}}))
@@ -328,21 +337,22 @@ def main():
     g("run", "jobs", "add-iam-policy-binding", job, f"--region={REG}", f"--member={cab}",
       "--role=roles/run.jobsExecutor", projeto=pid, tentativas=4)
     email = est.get("email") or perguntar("   E-mail da IMCORPTEC que vai acompanhar (veio na mensagem): ",
-                                          valida=lambda v: re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", v) is not None)
+                                          valida=lambda v: re.fullmatch(r"[a-z0-9._%+-]+@imcorptec\.com\.br", v.lower()) is not None,
+                                          campo="email").lower()
     papel_projeto(pid, f"user:{email}", "roles/viewer")  # olhar: não lê senha nem dado do banco
     est["email"] = email
     guardar(nome, est)
     print("   ok")
 
-    passo(9, "primeira ronda do médico (2–3 min)")
+    passo(9, "primeira Vigilia (ronda) do Medicus (2–3 min)")
     g("run", "jobs", "execute", job, "--args=preparar", f"--region={REG}", "--wait", projeto=pid, tentativas=3,
       pausa=30)
     g("run", "jobs", "execute", job, "--args=marcar", f"--region={REG}", "--wait", projeto=pid, tentativas=2)
     papel_projeto(pid, f"serviceAccount:{agendador}", "roles/run.invoker")
     uri = f"https://run.googleapis.com/v2/projects/{pid}/locations/{REG}/jobs/{job}:run"
-    acao = "update" if g("scheduler", "jobs", "describe", f"ronda-{nome}", f"--location={REG}", projeto=pid,
+    acao = "update" if g("scheduler", "jobs", "describe", f"vigilia-{nome}", f"--location={REG}", projeto=pid,
                          checar=False).returncode == 0 else "create"
-    g("scheduler", "jobs", acao, "http", f"ronda-{nome}", f"--location={REG}", "--schedule=*/5 * * * *",
+    g("scheduler", "jobs", acao, "http", f"vigilia-{nome}", f"--location={REG}", "--schedule=*/5 * * * *",
       f"--uri={uri}", "--http-method=POST", f"--oauth-service-account-email={agendador}",
       "--oauth-token-scope=https://www.googleapis.com/auth/cloud-platform", projeto=pid, tentativas=3)
     g("run", "jobs", "execute", job, f"--region={REG}", "--wait", projeto=pid, tentativas=2)
@@ -355,8 +365,8 @@ def main():
         "medico_pub": pub}, separators=(",", ":")).encode()).decode()
     est["codigo"] = codigo
     guardar(nome, est)
-    print("\n" + "═" * 60 + "\n  ✅ CASA PRONTA. O médico já está de ronda a cada 5 minutos.\n"
-          "  Copie o CÓDIGO DE ENTREGA abaixo (inteiro) e mande para a IMCORPTEC:\n" + "═" * 60)
+    print("\n" + "═" * 60 + "\n  ✅ DOMUS PRONTA. O Medicus já está de ronda (Vigilia) a cada 5 minutos.\n"
+          "  Copie a TESSERA (o código de entrega) abaixo, inteira, e mande para a IMCORPTEC:\n" + "═" * 60)
     print(f"\n{codigo}\n")
 
 
@@ -368,6 +378,8 @@ def _org(chave):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--respostas"]:
+        RESP = json.loads(sys.stdin.readline() or "{}")
     try:
         main()
     except KeyboardInterrupt:

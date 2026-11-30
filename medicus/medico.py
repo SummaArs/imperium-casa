@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 
 import gcp_rest as G
+import integracoes as INT
 import politica
 import porteiro as PORT
 import psycopg
@@ -168,13 +169,17 @@ def impressao(c, ate):
 
 
 def marcar_verde():
+    if TIPO == "forma":  # Central da FORMA: banco é o Atlas do cliente; a marca guarda hora boa e revisão boa
+        mem_gravar(f"estado/{CLIENTE}.json", {"ultimo_verde": dt.datetime.now(dt.timezone.utc).isoformat(),
+                                              "revisao_boa": G.revisao_servindo(SERVICO)})
+        return
     with adm() as c:
         mx = c.execute("SELECT coalesce(max(id),0) FROM lancamentos").fetchone()[0]
         hu, hl = impressao(c, mx)
         agora = c.execute("SELECT now()").fetchone()[0]
     mem_gravar(f"estado/{CLIENTE}.json", {"max_id": mx, "h_usuarios": hu, "h_prefixo": hl,
                                           "ultimo_verde": agora.astimezone(dt.timezone.utc).isoformat(),
-                                          "revisao_boa": G.revisao_servindo(SERVICO)})
+                                          "revisao_boa": G.revisao_servindo(SERVICO), "ultimo_completo": time.time()})
 
 
 # ───────── exames ─────────
@@ -183,6 +188,90 @@ class Inconclusivo(Exception):
 
 
 def examinar():
+    return examinar_forma() if TIPO == "forma" else examinar_sql()
+
+
+# ───────── Central da FORMA (Neotass e as próximas): exames pelo porteiro + integrações externas ─────────
+TIPO = os.environ.get("TIPO_CENTRAL", "sql")
+ULTIMAS_INTEGRACOES = []
+
+
+def http_forma(caminho, metodo="GET", corpo=None, timeout=25):
+    """Chamada à Central atrás do porteiro Google: o médico passa com um JWT assinado pela própria conta (doc do IAP;
+    o token de acesso simples falha de dentro da nuvem — medido: erro 90)."""
+    url = (G.servico(SERVICO) or {}).get("uri")
+    if not url:
+        raise ConnectionError("serviço não existe")
+    r = urllib.request.Request(url + caminho, method=metodo, data=None if corpo is None else json.dumps(corpo).encode(),
+                               headers={"Authorization": f"Bearer {G.jwt_iap(url)}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except Exception:  # noqa: BLE001
+            return e.code, {}
+
+
+def examinar_forma():
+    if G.servico(SERVICO) is None:
+        return {"servico", "container", "versao", "vigia"}
+    if not any(tentar(lambda: http_forma("/saude/vivo")[0] == 200, 1) for _ in range(2)):
+        return {"container", "versao", "vigia"}
+    st, pronto = tentar(lambda: http_forma("/saude/pronto"), 2) or (0, {})
+    if st != 200:
+        return {"credencial", "vigia"} if pronto.get("motivo") == "credencial" else {"banco", "vigia"}
+    st, r = tentar(lambda: http_forma("/saude/integracoes"), 2) or (0, {})
+    if st != 200:
+        return {"vigia"}  # a Central não responde aos exames: ponta a ponta quebrada
+    lista = r.get("integracoes", [])
+    ULTIMAS_INTEGRACOES[:] = lista
+    for nome in INT.soltar(lista):  # alguém consertou: solta sozinho
+        http_forma("/saude/remedio", "POST", {"integracao": nome, "acao": "SOLTAR"})
+        diario("SOLTOU", integracao=nome)
+    return INT.exames(lista)
+
+
+def remedio_api(acao, acoes):
+    for nome in INT.alvos(ULTIMAS_INTEGRACOES, acao):
+        st, r = http_forma("/saude/remedio", "POST", {"integracao": nome, "acao": acao, "motivo": "medicus"})
+        diario(acao, integracao=nome, status=st, depois=(r.get("depois") or {}).get("estado"))
+        acoes.append(f"{acao}:{nome}")
+
+
+# ───────── ronda leve: não acordar o banco à toa ─────────
+COMPLETO_A_CADA = int(os.environ.get("COMPLETO_A_CADA_S", "1800"))  # exame completo no mínimo a cada 30 min
+LEVE = {"modo": "completo"}
+
+
+def deve_examinar_completo(estados_endpoint, ultimo_completo, agora, intervalo=COMPLETO_A_CADA):
+    """Banco DORMINDO = ninguém usou e nada mudou nele (banco desligado não recebe escrita, nem de ataque):
+    a ronda olha só a Central, sem acordá-lo. Exceções: estado desconhecido/acordado → completo (acordado já
+    custa); completo vencido → completo (pega pane do provedor). Função pura: provada pela tabela inteira."""
+    if not estados_endpoint or any(e != "idle" for e in estados_endpoint):
+        return True
+    return ultimo_completo is None or agora - ultimo_completo >= intervalo
+
+
+def examinar_sql():
+    marca, _ = mem_ler(f"estado/{CLIENTE}.json")
+    try:
+        estados = [e.get("current_state") for e in np("/endpoints").get("endpoints", [])]
+    except Exception:  # noqa: BLE001 — sem saber, examina tudo (falha fechada)
+        estados = []
+    ultimo = (marca or {}).get("ultimo_completo")
+    if not deve_examinar_completo(estados, ultimo, time.time()):
+        LEVE["modo"] = "leve"
+        if G.servico(SERVICO) is None:
+            return {"servico", "container", "versao", "vigia"}
+        vivo = any(tentar(lambda: http("/saude/vivo")[0] == 200, 1) for _ in range(2))
+        return set() if vivo else {"container", "versao", "vigia"}
+    LEVE["modo"] = "completo"
+    return examinar_sql_completo()
+
+
+def examinar_sql_completo():
     try:
         np()
     except G.ErroGcp as e:
@@ -291,7 +380,9 @@ def voltar_versao(acoes):
 
 
 REMEDIOS = {"VOLTAR_FOTO": voltar_foto, "TROCAR_SENHA": trocar_senha, "RECONSTRUIR": reconstruir,
-            "REINICIAR": reiniciar, "VOLTAR_VERSAO": voltar_versao}
+            "REINICIAR": reiniciar, "VOLTAR_VERSAO": voltar_versao,
+            "RODAR_CHAVE": lambda acoes: remedio_api("RODAR_CHAVE", acoes),
+            "RECALIBRAR": lambda acoes: remedio_api("RECALIBRAR", acoes)}
 
 
 ULTIMOS_VERMELHOS = set()  # nomes de exames (sem dado) para o veredito
@@ -299,6 +390,7 @@ ULTIMOS_VERMELHOS = set()  # nomes de exames (sem dado) para o veredito
 
 def consertar(max_passos=8):
     acoes = []
+    anterior = None
     for _ in range(max_passos):
         try:
             v = examinar()
@@ -309,10 +401,20 @@ def consertar(max_passos=8):
         ULTIMOS_VERMELHOS.clear()
         ULTIMOS_VERMELHOS.update(v)
         diario("EXAME", vermelhos=sorted(v), decisao=d)
+        # O modelo provado supõe que todo remédio cura algo; na vida real nem sempre (ex.: o porteiro ainda não
+        # deixou o Medicus entrar). Mesmo remédio e NADA mudou = não insistir: chama gente com o diagnóstico.
+        if d not in politica.TERMINAIS and d != "RESOLVIDO" and anterior == (d, frozenset(v)):
+            diario("REMEDIO_SEM_EFEITO", remedio=d, vermelhos=sorted(v))
+            return "ESPECIALISTA", acoes + [f"{d} não mudou nada: especialista chamado com o diagnóstico"]
+        anterior = (d, frozenset(v))
         if d == "RESOLVIDO":
-            marcar_verde()
+            if LEVE["modo"] == "completo":  # na ronda leve não se toca no banco (nem para marcar verde)
+                marcar_verde()
             return d, acoes
         if d in politica.TERMINAIS:
+            if d == "SEGURAR":  # formato novo: pausa SÓ a integração afetada (a fila guarda tudo) e chama gente
+                remedio_api("SEGURAR", acoes)
+            acoes += INT.avisos(ULTIMAS_INTEGRACOES) if TIPO == "forma" else []
             return d, acoes
         try:
             if REMEDIOS[d](acoes) == "ESPECIALISTA":
@@ -396,6 +498,10 @@ def comando_manual(cmd_b64, ass_b64):
             return "RECUSADO", [f"comando recusado: {motivo}"]
     diario("COMANDO_ACEITO", acao=cmd["acao"], nonce=cmd["nonce"])
     d = "ERRO"
+    if cmd["acao"] == "atualizar":  # publicar versão nova: o recibo diz se ficou ou se voltou sozinho
+        resultado, acoes = publicar_versao(cmd["imagem"])
+        recibo(cmd, "ACEITO" if resultado != "RECUSADA" else "RECUSADO", acoes[-1] if acoes else resultado)
+        return ("RESOLVIDO" if resultado == "PUBLICADA" else "ESPECIALISTA" if resultado == "VOLTOU" else "RECUSADO"), acoes
     try:
         if cmd["acao"] == "consertar":
             d, depois = consertar()
@@ -406,6 +512,53 @@ def comando_manual(cmd_b64, ass_b64):
         return d, acoes + depois
     finally:
         recibo(cmd, "ACEITO", f"executado; cliente ficou {d}")
+
+
+# ───────── publicar versão (comando "atualizar", assinado pela digital) ─────────
+EXAMES_DE_VERSAO = {"servico", "container", "versao", "vigia", "banco", "credencial"}  # o que uma versão pode quebrar
+
+
+def publicar_versao(imagem):
+    """Publica a imagem (por digest) e SÓ a grava como boa se a Central ficar verde; senão volta sozinho.
+    Devolve (PUBLICADA | VOLTOU | RECUSADA, ações)."""
+    repo = f"{G.REGIAO}-docker.pkg.dev/{G.PROJETO}/imperium/"
+    if not imagem.startswith(repo):
+        diario("VERSAO_RECUSADA", motivo="imagem fora do repositório do cliente")
+        return "RECUSADA", ["versão recusada: a imagem não está no repositório desta casa"]
+    pacote, digest = imagem[len(repo):].split("@", 1)
+    try:  # existe de verdade no repositório do cliente? (o Medicus só lê o próprio repositório)
+        G.req("GET", f"https://artifactregistry.googleapis.com/v1/projects/{G.PROJETO}/locations/{G.REGIAO}/"
+                     f"repositories/imperium/dockerImages/{pacote}@{digest}")
+    except G.ErroGcp as e:
+        diario("VERSAO_RECUSADA", motivo=f"imagem não encontrada ({e.status})")
+        return "RECUSADA", ["versão recusada: a imagem não existe no repositório desta casa"]
+    m = modelo()
+    anterior = m["template"]["containers"][0]["image"]
+    revisao_antes = G.revisao_servindo(SERVICO)
+    novo = json.loads(json.dumps(m))
+    novo["template"]["containers"][0]["image"] = imagem
+    curto = digest.split(":")[1][:12]
+    diario("VERSAO_PUBLICANDO", de=anterior.rsplit("@", 1)[-1][-12:], para=curto)
+    try:
+        G.implantar(SERVICO, novo)
+        time.sleep(5)
+        vermelhos = set()
+        for _ in range(3):  # a revisão nova precisa responder; dá ~1 min para aquecer
+            vermelhos = examinar() & EXAMES_DE_VERSAO
+            if not vermelhos:
+                break
+            time.sleep(20)
+    except Exception as e:  # noqa: BLE001 — revisão que nem sobe também é "não ficou verde"
+        vermelhos = {f"publicação falhou: {type(e).__name__}"}
+    if vermelhos:
+        if revisao_antes:
+            G.trafego_para(SERVICO, revisao_antes)  # volta o tráfego para a versão que estava boa
+        diario("VERSAO_VOLTOU", para=revisao_antes, motivo=sorted(vermelhos))
+        return "VOLTOU", [f"versão {curto} falhou na saúde ({', '.join(sorted(vermelhos))}): voltou sozinho para a anterior"]
+    mem_gravar(f"config/{SERVICO}.json", novo)  # daqui para frente, reconstruir usa a versão nova
+    marcar_verde()
+    diario("VERSAO_PUBLICADA", imagem=curto)
+    return "PUBLICADA", [f"versão {curto} publicada e verde"]
 
 
 # ───────── trava: duas rondas nunca consertam ao mesmo tempo ─────────
@@ -469,6 +622,14 @@ def preparar():
 
 if __name__ == "__main__":
     t0 = time.time()
+    if sys.argv[1:] == ["sonda-forma"]:  # diagnóstico (só o dono passa argumento): o Medicus passa pelo porteiro?
+        for caminho in ("/saude/vivo", "/saude/integracoes"):
+            try:
+                st, corpo = http_forma(caminho)
+                print("SONDA", caminho, st, json.dumps(corpo)[:160], flush=True)
+            except Exception as e:  # noqa: BLE001
+                print("SONDA", caminho, "ERRO", type(e).__name__, str(e)[:200], flush=True)
+        sys.exit(0)
     if sys.argv[1:] == ["preparar"]:
         preparar()
         desfecho, acoes, manuais = "PREPARADO", [], []

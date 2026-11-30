@@ -10,6 +10,7 @@ Desafio assinado = sha256(comando). A passkey assina authenticatorData || sha256
 import base64
 import hashlib
 import json
+import re
 import sqlite3
 import struct
 
@@ -17,8 +18,12 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 
-ACOES = {"consertar", "reconstruir", "reiniciar", "voltar_versao", "voltar_foto", "trocar_senha"}
+ACOES = {"consertar", "reconstruir", "reiniciar", "voltar_versao", "voltar_foto", "trocar_senha", "atualizar"}
 CAMPOS = ("acao", "cliente", "emitido", "expira", "nonce")
+# "atualizar" (publicar versão nova) leva EXATAMENTE um campo a mais: a imagem por digest (imutável). A digital
+# assina o digest: ninguém troca a imagem depois. O Medicus ainda confere que é do repositório do PRÓPRIO cliente.
+CAMPOS_ATUALIZAR = tuple(sorted(CAMPOS + ("imagem",)))
+IMAGEM = re.compile(r"^[a-z0-9-]+-docker\.pkg\.dev/[a-z0-9-]+/imperium/[a-z0-9-]+@sha256:[0-9a-f]{64}$")
 JANELA_MAX = 120  # s entre emissão e validade
 FOLGA_RELOGIO = 30  # s de relógio adiantado tolerado
 MAX_BYTES = 4096
@@ -65,12 +70,15 @@ class Porteiro:
         if not isinstance(cmd_bytes, bytes) or len(cmd_bytes) > MAX_BYTES:
             raise Recusa("tamanho")
         cmd = json.loads(cmd_bytes)
-        if not isinstance(cmd, dict) or tuple(sorted(cmd)) != CAMPOS or canonico(cmd) != cmd_bytes:
+        esperado = CAMPOS_ATUALIZAR if isinstance(cmd, dict) and cmd.get("acao") == "atualizar" else CAMPOS
+        if not isinstance(cmd, dict) or tuple(sorted(cmd)) != esperado or canonico(cmd) != cmd_bytes:
             raise Recusa("comando não canônico")
         if cmd["cliente"] != self.cliente:
             raise Recusa("comando de outro cliente")
         if cmd["acao"] not in ACOES:
             raise Recusa("ação não permitida")
+        if cmd["acao"] == "atualizar" and not (type(cmd["imagem"]) is str and IMAGEM.match(cmd["imagem"])):
+            raise Recusa("imagem inválida (precisa ser por digest sha256)")
         if not all(type(cmd[k]) is int for k in ("emitido", "expira")) or type(cmd["nonce"]) is not str:
             raise Recusa("tipos")
         if not (cmd["emitido"] <= agora + FOLGA_RELOGIO and agora < cmd["expira"]
