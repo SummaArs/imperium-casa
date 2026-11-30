@@ -42,11 +42,11 @@ python3 instalar.py
 Ele vai perguntar 5 coisas:
 
 1. **Nome curto da empresa** — só letras minúsculas, ex.: `padaria`.
-2. **A chave do Neon** — cole e aperte Enter. Ela **não aparece** na tela; é assim mesmo.
-3. **Autorizar os aparelhos da IMCORPTEC** — digite `s`.
-4. **E-mail da IMCORPTEC** — o que veio na mensagem que você recebeu.
-5. **Vai entrar alguém com e-mail de fora da sua empresa?** (Gmail, outra empresa ou a IMCORPTEC) —
+2. **Vai entrar alguém com e-mail de fora da sua empresa?** (Gmail, outra empresa ou a IMCORPTEC) —
    `s` ou `n`. Se responder `s`, siga o **Passo 4** quando ele pedir.
+3. **A chave do Neon** — cole e aperte Enter. Ela **não aparece** na tela; é assim mesmo.
+4. **Autorizar os aparelhos da IMCORPTEC** — digite `s`.
+5. **E-mail da IMCORPTEC** — o que veio na mensagem que você recebeu.
 
 Se o Google pedir para **Autorizar** o Cloud Shell, clique em **Autorizar**.
 

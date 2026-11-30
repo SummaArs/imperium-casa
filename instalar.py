@@ -189,29 +189,46 @@ def porteiro_papel(pid, servico, membro, papel):
       "--resource-type=cloud-run", f"--service={servico}", projeto=pid, tentativas=4)
 
 
-def liberar_dominio(pid):
-    """Regra da organização "só e-mails do nosso domínio" (empresas com Google Workspace). Abre a exceção SÓ neste
-    projeto. Quem entra continua sendo a lista de Pessoas. Sem poder para isso: explica para o TI e segue."""
+def regra_dominio(lp, fora, imc):
+    """Função pura (provada em prova_casa.py). lp = regra 'só e-mails do nosso domínio' em vigor no projeto.
+    Devolve a regra nova do PROJETO, ou None se nada precisa mudar:
+      · sem regra (conta comum, ou organização que não restringe) → None
+      · só a equipe da empresa vai entrar → acrescenta SÓ a IMCORPTEC à lista que a empresa já permite (estreito)
+      · vai entrar gente de fora (Gmail, outra empresa) → abre para qualquer conta, SÓ neste projeto
+    Quem de fato entra continua sendo a lista de Pessoas, dentro da licença."""
+    if lp.get("allValues") == "ALLOW" or not (lp.get("allowedValues") or lp.get("allValues") == "DENY"):
+        return None
+    if fora == "s":
+        return {"allValues": "ALLOW"}
+    atuais = list(lp.get("allowedValues") or [])
+    return None if imc in atuais else {"allowedValues": sorted(set(atuais) | {imc})}
+
+
+def abrir_para_imcorptec(pid, fora):
+    """Roda ANTES de qualquer permissão à IMCORPTEC (fábrica, cabine, e-mail): numa empresa com a regra de domínio,
+    sem isto a instalação pararia no meio (a regra barra também as contas de serviço de fora)."""
     pol = g("resource-manager", "org-policies", "describe", "iam.allowedPolicyMemberDomains", "--effective",
             projeto=pid, js=True, checar=False)
-    lp = (pol or {}).get("listPolicy", {}) if isinstance(pol, dict) else {}
-    if not (lp.get("allowedValues") or lp.get("allValues") == "DENY"):
-        print("   e-mails de fora: a sua conta não tem a regra de domínio (nada a liberar)")
+    nova = regra_dominio((pol or {}).get("listPolicy", {}) if isinstance(pol, dict) else {}, fora, IMC["cliente_google"])
+    if nova is None:
+        print("   regra de domínio: nada a mudar")
         return
+    corpo = ("  allValues: ALLOW\n" if "allValues" in nova
+             else "  allowedValues:\n" + "".join(f"  - {v}\n" for v in nova["allowedValues"]))
+    texto = "constraint: constraints/iam.allowedPolicyMemberDomains\nlistPolicy:\n" + corpo
     arq = pathlib.Path.home() / ".imperium-dominio.yaml"
-    arq.write_text("constraint: constraints/iam.allowedPolicyMemberDomains\nlistPolicy:\n  allValues: ALLOW\n")
+    arq.write_text(texto)
     try:
         r = g("resource-manager", "org-policies", "set-policy", str(arq), projeto=pid, checar=False)
     finally:
         arq.unlink()
     if r.returncode == 0:
-        print("   e-mails de fora: exceção aberta SÓ neste projeto (o resto da sua empresa continua fechado)")
+        print("   regra de domínio: exceção aberta SÓ neste projeto (o resto da sua empresa continua como está)")
         return
-    print("   ⚠ A sua empresa só permite e-mails do próprio domínio e esta conta não pode abrir exceção.\n"
-          "     A casa fica pronta assim mesmo (entram só e-mails da empresa). Para liberar os de fora, o\n"
-          "     administrador do Google da empresa roda, uma vez, no Cloud Shell:\n"
-          "     printf 'constraint: constraints/iam.allowedPolicyMemberDomains\\nlistPolicy:\\n  allValues: ALLOW\\n' "
-          f"> d.yaml && gcloud resource-manager org-policies set-policy d.yaml --project={pid}")
+    linha = texto.replace("\n", "\\n")
+    falha("a regra de domínio da sua empresa não deixa a IMCORPTEC cuidar desta casa, e esta conta não pode abrir exceção",
+          "peça ao administrador do Google da empresa para rodar UMA vez no Cloud Shell e depois rode de novo o instalador:\n"
+          f"   printf '{linha}' > d.yaml && gcloud resource-manager org-policies set-policy d.yaml --project={pid}")
 
 
 def oauth_proprio(pid, servico):
@@ -256,6 +273,10 @@ def main():
     nome = perguntar("Nome curto da empresa (só letras minúsculas e números, ex.: padaria): ",
                      valida=lambda v: re.fullmatch(r"[a-z][a-z0-9]{2,14}", v) is not None)
     est = json.loads(estado_arq(nome).read_text()) if estado_arq(nome).exists() else {"nome": nome}
+    ant = est.get("fora")  # muda de ideia rodando de novo (Enter = mantém a resposta anterior)
+    fora = perguntar("Vai entrar alguém com e-mail de FORA da sua empresa (Gmail, outra empresa, a IMCORPTEC)? [s/n]"
+                     + (f" (Enter = {ant}): " if ant else ": "), padrao=ant, valida=lambda v: v.lower() in ("s", "n")).lower()
+    est["fora"] = fora
 
     passo(1, "projeto na sua conta Google + faturamento")
     pid = est.get("projeto") or f"imperium-{nome}-{secrets.token_hex(2)}"
@@ -287,6 +308,7 @@ def main():
       "iap.googleapis.com", projeto=pid, tentativas=3)
     num = g("projects", "describe", pid, js=True)["projectNumber"]
     identidade_porteiro(num)
+    abrir_para_imcorptec(pid, fora)
     computa = f"{num}-compute@developer.gserviceaccount.com"
     print("   ok")
 
@@ -454,12 +476,7 @@ def main():
 
     passo(9, "quem pode entrar na sua Central")
     print("   Entra só quem você puser em Pessoas, dentro da licença do contrato.")
-    fora = est.get("fora") or perguntar("   Vai entrar alguém com e-mail de FORA da sua empresa (Gmail, outra empresa, "
-                                        "a IMCORPTEC)? [s/n]: ", valida=lambda v: v.lower() in ("s", "n")).lower()
-    est["fora"] = fora
-    guardar(nome, est)
     if fora == "s":
-        liberar_dominio(pid)
         oauth_proprio(pid, servico)
     print("   ok")
 
