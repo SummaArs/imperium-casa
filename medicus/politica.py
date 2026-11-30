@@ -14,12 +14,12 @@ reais ao Neon e ao container; a política (`decidir`) e a prova continuam as mes
 # ───────── o mundo (simulado aqui; real na próxima fase) ─────────
 
 CAUSAS = ("cobranca", "banco_fora", "dados_corrompidos", "senha_app",
-          "servico_perdido", "container_travado", "versao_ruim",
+          "servico_perdido", "container_travado", "versao_ruim", "ostium_fora",
           # integrações externas (Omie, Monday…): o provedor muda, e o médico também cuida disso
           "chave_api_com_reserva", "contrato_conhecido", "chave_api_sem_reserva", "contrato_novo", "provedor_fora",
           "desconhecida")
 
-EXAMES = ("cobranca", "banco", "dados", "credencial", "servico", "container", "versao",
+EXAMES = ("cobranca", "banco", "dados", "credencial", "servico", "container", "versao", "ostium",
           "api_chave_reserva", "api_contrato_conhecido", "api_chave", "api_contrato", "api_fora", "vigia")
 
 # que exames cada causa deixa vermelhos (o que se enxerga de fora)
@@ -31,6 +31,7 @@ EFEITO = {
     "servico_perdido": {"servico", "container", "versao", "vigia"},  # serviço apagado
     "container_travado": {"container", "versao", "vigia"},
     "versao_ruim": {"versao", "vigia"},
+    "ostium_fora": {"ostium"},  # a porta do webhook não leva mais até a Central (o resto da casa funciona)
     "chave_api_com_reserva": {"api_chave_reserva"},     # provedor recusou a chave; há reserva na Arca
     "contrato_conhecido": {"api_contrato_conhecido"},   # formato mudou de um jeito que sabemos remapear
     "chave_api_sem_reserva": {"api_chave"},             # chave recusada e nenhuma reserva
@@ -46,6 +47,7 @@ CURA = {
     "RECONSTRUIR": {"servico_perdido", "container_travado", "versao_ruim"},
     "REINICIAR": {"container_travado"},
     "VOLTAR_VERSAO": {"versao_ruim"},
+    "REABRIR_OSTIUM": {"ostium_fora"},
     "RODAR_CHAVE": {"chave_api_com_reserva"},
     "RECALIBRAR": {"contrato_conhecido"},
 }
@@ -62,6 +64,7 @@ DECISAO = {
     "servico": "RECONSTRUIR",
     "container": "REINICIAR",
     "versao": "VOLTAR_VERSAO",
+    "ostium": "REABRIR_OSTIUM",  # republica a porta a partir do modelo guardado
     "api_chave_reserva": "RODAR_CHAVE",      # troca para a chave reserva (Arca) e confere
     "api_contrato_conhecido": "RECALIBRAR",  # remapeia (campo renomeado, coluna trocada) e confere com ensaio
     "api_chave": "AVISAR_CLIENTE",           # "cole a chave nova em Configurar" — 1 colagem, qualquer um faz

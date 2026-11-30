@@ -18,13 +18,27 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 
-ACOES = {"consertar", "reconstruir", "reiniciar", "voltar_versao", "voltar_foto", "trocar_senha", "atualizar"}
+ACOES = {"consertar", "reconstruir", "reiniciar", "voltar_versao", "voltar_foto", "trocar_senha", "atualizar", "licenca",
+         "aparelho", "revogar", "cuidado"}
 CAMPOS = ("acao", "cliente", "emitido", "expira", "nonce")
 # "atualizar" (publicar versão nova) leva EXATAMENTE um campo a mais: a imagem por digest (imutável). A digital
 # assina o digest: ninguém troca a imagem depois. O Medicus ainda confere que é do repositório do PRÓPRIO cliente.
-CAMPOS_ATUALIZAR = tuple(sorted(CAMPOS + ("imagem",)))
+# "licenca" (quantos usuários o contrato permite) leva EXATAMENTE o campo "usuarios": inteiro de 1 a 9.999.
+# "aparelho" leva o aparelho NOVO da equipe ({cid, pem, quem}); "revogar" leva o cid a tirar. Os dois valem para
+# a frota inteira com UMA digital (cliente "*"): cada casa consome o nonce uma vez. Nenhum outro comando vale para "*".
+# "cuidado" (atualizar o próprio Medicus) leva SÓ o digest: cada casa procura a imagem no PRÓPRIO repositório.
+EXTRA = {"atualizar": ("imagem",), "licenca": ("usuarios",), "aparelho": ("novo",), "revogar": ("alvo",),
+         "cuidado": ("digest",)}
+FROTA = {"aparelho", "revogar", "cuidado"}
+DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+CID = re.compile(r"^[A-Za-z0-9_-]{16,256}$")
+MAX_USUARIOS = 9999
 IMAGEM = re.compile(r"^[a-z0-9-]+-docker\.pkg\.dev/[a-z0-9-]+/imperium/[a-z0-9-]+@sha256:[0-9a-f]{64}$")
-JANELA_MAX = 120  # s entre emissão e validade
+JANELA_MAX = 120  # s entre emissão e validade (comando de UMA casa: a cabine dispara o médico na hora)
+# comando de FROTA (cliente "*"): com 1.000 casas o disparo imediato não é garantido (cota da API); a casa lê a caixa
+# na ronda (a cada 5 min). 15 min cobre 2 rondas + folga. Repetir dentro da janela não faz mal: o nonce é por casa e
+# as três ações de frota são idempotentes (aparelho já aceito, já revogado, cuidado já instalado = nada muda).
+JANELA_FROTA = 900
 FOLGA_RELOGIO = 30  # s de relógio adiantado tolerado
 MAX_BYTES = 4096
 
@@ -70,19 +84,28 @@ class Porteiro:
         if not isinstance(cmd_bytes, bytes) or len(cmd_bytes) > MAX_BYTES:
             raise Recusa("tamanho")
         cmd = json.loads(cmd_bytes)
-        esperado = CAMPOS_ATUALIZAR if isinstance(cmd, dict) and cmd.get("acao") == "atualizar" else CAMPOS
+        extra = EXTRA.get(cmd.get("acao"), ()) if isinstance(cmd, dict) else ()
+        esperado = tuple(sorted(CAMPOS + extra))
         if not isinstance(cmd, dict) or tuple(sorted(cmd)) != esperado or canonico(cmd) != cmd_bytes:
             raise Recusa("comando não canônico")
-        if cmd["cliente"] != self.cliente:
+        if cmd["cliente"] != self.cliente and not (cmd["cliente"] == "*" and cmd["acao"] in FROTA):
             raise Recusa("comando de outro cliente")
         if cmd["acao"] not in ACOES:
             raise Recusa("ação não permitida")
         if cmd["acao"] == "atualizar" and not (type(cmd["imagem"]) is str and IMAGEM.match(cmd["imagem"])):
             raise Recusa("imagem inválida (precisa ser por digest sha256)")
+        if cmd["acao"] == "licenca" and not (type(cmd["usuarios"]) is int and 1 <= cmd["usuarios"] <= MAX_USUARIOS):
+            raise Recusa("licença inválida (usuários: inteiro de 1 a 9.999)")
+        if cmd["acao"] == "aparelho" and not aparelho_valido(cmd["novo"]):
+            raise Recusa("aparelho novo inválido")
+        if cmd["acao"] == "revogar" and not (type(cmd["alvo"]) is str and CID.match(cmd["alvo"])):
+            raise Recusa("aparelho a revogar inválido")
+        if cmd["acao"] == "cuidado" and not (type(cmd["digest"]) is str and DIGEST.match(cmd["digest"])):
+            raise Recusa("cuidado inválido (precisa ser sha256:…)")
         if not all(type(cmd[k]) is int for k in ("emitido", "expira")) or type(cmd["nonce"]) is not str:
             raise Recusa("tipos")
         if not (cmd["emitido"] <= agora + FOLGA_RELOGIO and agora < cmd["expira"]
-                and 0 < cmd["expira"] - cmd["emitido"] <= JANELA_MAX):
+                and 0 < cmd["expira"] - cmd["emitido"] <= (JANELA_FROTA if cmd["cliente"] == "*" else JANELA_MAX)):
             raise Recusa("fora da validade")
         if not 16 <= len(cmd["nonce"]) <= 64:
             raise Recusa("nonce")
@@ -139,6 +162,19 @@ class MemoriaSqlite:
 
     def gravar_contador(self, cid, n):
         self.db.execute("INSERT INTO contador VALUES (?, ?) ON CONFLICT(cid) DO UPDATE SET n = excluded.n", (cid, n))
+
+
+def aparelho_valido(n):
+    """{cid, pem, quem}: cid simples, chave PÚBLICA P-256 de verdade (a mesma que a passkey gera), nome curto."""
+    if not (isinstance(n, dict) and set(n) == {"cid", "pem", "quem"} and all(type(n[k]) is str for k in n)):
+        return False
+    if not (CID.match(n["cid"]) and len(n["quem"]) <= 60 and n["quem"].isprintable() and len(n["pem"]) <= 600):
+        return False
+    try:
+        chave = _pem(n["pem"])
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(chave, ec.EllipticCurvePublicKey) and chave.curve.name == "secp256r1"
 
 
 def _pem(pem):

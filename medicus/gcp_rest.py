@@ -134,9 +134,11 @@ def implantar(nome, modelo, extra_env=None):
 
 
 def trafego_para(nome, revisao):
+    # SÓ o tráfego (updateMask): reenviar o serviço inteiro levaria junto o modelo da versão quebrada e o Google
+    # recusaria a volta (achado no ensaio 30/11: o comando de voltar falhou pela mesma imagem que não subia)
     s = servico(nome)
-    s["traffic"] = [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", "revision": revisao, "percent": 100}]
-    return _esperar(req("PATCH", f"{RUN}/{s['name']}", s))
+    alvo = [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", "revision": revisao, "percent": 100}]
+    return _esperar(req("PATCH", f"{RUN}/{s['name']}?updateMask=traffic", {"traffic": alvo}))
 
 
 def revisao_servindo(nome):

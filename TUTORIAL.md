@@ -7,8 +7,8 @@
 Em uns **10 minutos** vamos montar, **na sua própria conta**, a sua **Domus**: a casa onde o seu sistema vai morar.
 
 - Tudo fica no **seu nome** e é pago por você, direto ao Google e ao Neon.
-- A IMCORPTEC **não recebe nenhuma senha**. Ela só consegue **ver** se está tudo bem e **pedir** ao médico que conserte, sempre com a digital de alguém da equipe.
-- O **Medicus** (o médico) é um programa que mora na sua conta e cuida de tudo sozinho a cada 5 minutos.
+- A IMCORPTEC **não recebe nenhuma senha**. Ela só consegue **ver** se está tudo bem e **pedir** cuidados na sua casa, sempre com a digital de alguém da equipe dela.
+- A sua casa passa a ser **verificada a cada 5 minutos** pelo cuidado automático da IMCORPTEC, que conserta sozinho o que tem conserto.
 
 Clique em **Próximo** (Next) para começar.
 
@@ -39,29 +39,56 @@ Clique no botão de copiar ao lado do comando abaixo, cole no terminal (a tela p
 python3 instalar.py
 ```
 
-Ele vai perguntar 4 coisas:
+Ele vai perguntar 5 coisas:
 
 1. **Nome curto da empresa** — só letras minúsculas, ex.: `padaria`.
 2. **A chave do Neon** — cole e aperte Enter. Ela **não aparece** na tela; é assim mesmo.
 3. **Autorizar os aparelhos da IMCORPTEC** — digite `s`.
 4. **E-mail da IMCORPTEC** — o que veio na mensagem que você recebeu.
+5. **Vai entrar alguém com e-mail de fora da sua empresa?** (Gmail, outra empresa ou a IMCORPTEC) —
+   `s` ou `n`. Se responder `s`, siga o **Passo 4** quando ele pedir.
 
 Se o Google pedir para **Autorizar** o Cloud Shell, clique em **Autorizar**.
 
 Depois é só esperar. Se aparecer **✋ PAROU**, rode o mesmo comando de novo: ele continua de onde parou.
 
-## Passo 4 — Enviar a Tessera (o código de entrega)
+## Passo 4 — Login para e-mails de fora (só se respondeu `s`)
+
+O Google só deixa entrar gente de fora da sua empresa se a sua casa tiver o **próprio login** registrado
+(o Google chama isso de "cliente OAuth"). É feito **uma vez só**, em uns 5 minutos. O instalador mostra os
+links certos (já com o seu projeto); aqui está o mesmo caminho com calma:
+
+1. **Começar** — no primeiro link, clique em **Começar** (Get started) e preencha:
+   nome do app **IMPERIUM**, e-mail de suporte **o seu**, público **Externo**, contato **o seu** → **Criar**.
+2. **Publicar** — no segundo link, clique em **Publicar app** (Publish app) e confirme.
+   Fica "Em produção". Isso **não** abre a sua Central: entra só quem estiver na lista de **Pessoas**.
+3. **Criar o login** — no terceiro link, tipo **Aplicativo da Web**, nome **IMPERIUM** → **Criar**.
+   Aparecem o **ID do cliente** e a **Chave secreta do cliente**. Deixe essa janela aberta.
+4. Volte ao terminal: **cole o ID**, aperte Enter, **cole a chave** (ela não aparece) e aperte Enter.
+5. O terminal mostra um endereço que começa com `https://iap.googleapis.com/...`. Na janela do login,
+   em **URIs de redirecionamento autorizados** → **Adicionar URI**, cole esse endereço e clique em **Salvar**.
+   Volte ao terminal e aperte Enter.
+
+Se a sua empresa usa Google Workspace com a regra "só e-mails do nosso domínio", o instalador tenta abrir
+uma exceção **só para esta casa**. Se você não tiver permissão para isso, ele mostra um comando para o
+administrador do Google da empresa rodar uma vez — a casa fica pronta mesmo assim.
+
+## Passo 5 — Enviar a Tessera (o código de entrega)
 
 No final aparece **✅ DOMUS PRONTA** e um código grande que começa com `IMPERIUM1.` — é a **Tessera**.
 
 **Copie o código inteiro** e mande para a IMCORPTEC pelo WhatsApp.
 
-A Tessera não tem senha nenhuma: ela só diz à IMCORPTEC onde fica o mural do seu Medicus.
+A Tessera não tem senha nenhuma: ela só diz à IMCORPTEC onde acompanhar a saúde da sua casa.
 
 ## Pronto!
 
 <walkthrough-conclusion-trophy></walkthrough-conclusion-trophy>
 
-A sua Domus está de pé e o Medicus já está de ronda.
+A sua Domus está de pé e já está sendo verificada a cada 5 minutos.
+
+Para entrar: o endereço da sua Central aparece no final do instalador. Para dar acesso à sua equipe,
+use a tela **Pessoas** dentro do sistema (cada pessoa entra com a conta Google dela; a quantidade segue
+o seu contrato).
 
 A IMCORPTEC vai colocar o seu sistema dentro dela e combinar com você o primeiro teste.

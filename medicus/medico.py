@@ -227,10 +227,55 @@ def examinar_forma():
         return {"vigia"}  # a Central não responde aos exames: ponta a ponta quebrada
     lista = r.get("integracoes", [])
     ULTIMAS_INTEGRACOES[:] = lista
+    acesso = r.get("acesso") or {}
+    if acesso.get("tirados"):  # a Central tirou do porteiro alguém que não estava em Pessoas
+        diario("ACESSO_CORRIGIDO", tirados=acesso["tirados"])
+    elif acesso.get("erro"):
+        diario("ACESSO_SEM_CONFERIR", erro=str(acesso["erro"])[:200])
     for nome in INT.soltar(lista):  # alguém consertou: solta sozinho
         http_forma("/saude/remedio", "POST", {"integracao": nome, "acao": "SOLTAR"})
         diario("SOLTOU", integracao=nome)
-    return INT.exames(lista)
+    return INT.exames(lista) | exame_ostium()
+
+
+# ───────── Ostium: a porta pública do webhook (só existe se abrir_ostium.py guardou o modelo dela) ─────────
+OSTIUM = f"ostium-{CLIENTE}"
+
+
+def modelo_ostium():
+    m, _ = mem_ler(f"config/{OSTIUM}.json")
+    return m
+
+
+def exame_ostium():
+    """Faz o que o Monday faz: manda um `challenge` pela porta pública e espera o mesmo de volta. Só volta se
+    atravessou Ostium → porteiro → Central. O token do caminho é falso: a Central responde o challenge sem gravar nada."""
+    m = modelo_ostium()
+    if m is None:
+        return set()
+    url = (G.servico(OSTIUM) or {}).get("uri")
+    if not url:
+        return {"ostium"}
+    rota = next(e["value"] for e in m["template"]["containers"][0]["env"] if e["name"] == "ROTAS").split(",")[0]
+
+    def atravessa():
+        r = urllib.request.Request(url + rota + "medicus" + "0" * 20, data=b'{"challenge":"medicus"}', method="POST",
+                                   headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(r, timeout=30) as resp:
+            return json.loads(resp.read()) == {"challenge": "medicus"}
+
+    return set() if tentar(atravessa, 2) else {"ostium"}
+
+
+def reabrir_ostium(acoes):
+    """Republica a porta a partir do modelo. Porta APAGADA o Medicus não recria: criar serviço público exige um
+    poder (setIamPolicy) que ele de propósito não tem — chama gente com o diagnóstico."""
+    if G.servico(OSTIUM) is None:
+        diario("OSTIUM_APAGADO", conserto="rodar abrir_ostium.py com a conta do dono")
+        return "ESPECIALISTA"
+    G.implantar(OSTIUM, modelo_ostium(), {"REINICIO": carimbo()})
+    acoes.append("REABRIR_OSTIUM")
+    diario("REABRIR_OSTIUM")
 
 
 def remedio_api(acao, acoes):
@@ -380,7 +425,7 @@ def voltar_versao(acoes):
 
 
 REMEDIOS = {"VOLTAR_FOTO": voltar_foto, "TROCAR_SENHA": trocar_senha, "RECONSTRUIR": reconstruir,
-            "REINICIAR": reiniciar, "VOLTAR_VERSAO": voltar_versao,
+            "REINICIAR": reiniciar, "VOLTAR_VERSAO": voltar_versao, "REABRIR_OSTIUM": reabrir_ostium,
             "RODAR_CHAVE": lambda acoes: remedio_api("RODAR_CHAVE", acoes),
             "RECALIBRAR": lambda acoes: remedio_api("RECALIBRAR", acoes)}
 
@@ -444,7 +489,7 @@ def processar_caixa(limite=5):
             pedido = json.loads(dados)
             feitos.append(comando_manual(pedido["comando"], pedido["assinatura"]))
         except Exception as e:  # noqa: BLE001
-            diario("COMANDO_RECUSADO", motivo=f"malformado: {type(e).__name__}")
+            diario("COMANDO_RECUSADO", motivo=f"malformado: {type(e).__name__}", detalhe=str(e)[:300])
             recibo({}, "RECUSADO", f"malformado ({type(e).__name__})")
             feitos.append(("RECUSADO", [f"comando recusado: malformado ({type(e).__name__})"]))
         finally:
@@ -498,10 +543,22 @@ def comando_manual(cmd_b64, ass_b64):
             return "RECUSADO", [f"comando recusado: {motivo}"]
     diario("COMANDO_ACEITO", acao=cmd["acao"], nonce=cmd["nonce"])
     d = "ERRO"
+    if cmd["acao"] == "cuidado":  # atualizar o próprio cuidado: troca a imagem, autoteste, volta se falhar
+        resultado, acoes = atualizar_cuidado(cmd["digest"])
+        recibo(cmd, "RECUSADO" if resultado == "RECUSADO" else "ACEITO", acoes[-1])
+        return ("RESOLVIDO" if resultado in ("ATUALIZADO", "JA") else "RECUSADO" if resultado == "RECUSADO" else "ESPECIALISTA"), acoes
+    if cmd["acao"] in ("aparelho", "revogar"):  # equipe da IMCORPTEC: aparelho novo ou perdido
+        ok, motivo = mudar_aparelhos(cmd)
+        recibo(cmd, "ACEITO" if ok else "RECUSADO", motivo)
+        return ("RESOLVIDO" if ok else "RECUSADO"), [motivo]
+    if cmd["acao"] == "licenca":  # quantas pessoas o contrato permite: o recibo diz se a Central confirmou
+        resultado, acoes = aplicar_licenca(cmd["usuarios"])
+        recibo(cmd, "ACEITO" if resultado == "APLICADA" else "RECUSADO", acoes[-1])
+        return ("RESOLVIDO" if resultado == "APLICADA" else "ESPECIALISTA"), acoes
     if cmd["acao"] == "atualizar":  # publicar versão nova: o recibo diz se ficou ou se voltou sozinho
         resultado, acoes = publicar_versao(cmd["imagem"])
         recibo(cmd, "ACEITO" if resultado != "RECUSADA" else "RECUSADO", acoes[-1] if acoes else resultado)
-        return ("RESOLVIDO" if resultado == "PUBLICADA" else "ESPECIALISTA" if resultado == "VOLTOU" else "RECUSADO"), acoes
+        return ("RESOLVIDO" if resultado == "PUBLICADA" else "RECUSADO" if resultado == "RECUSADA" else "ESPECIALISTA"), acoes
     try:
         if cmd["acao"] == "consertar":
             d, depois = consertar()
@@ -538,13 +595,17 @@ def publicar_versao(imagem):
     novo = json.loads(json.dumps(m))
     novo["template"]["containers"][0]["image"] = imagem
     curto = digest.split(":")[1][:12]
-    diario("VERSAO_PUBLICANDO", de=anterior.rsplit("@", 1)[-1][-12:], para=curto)
+    c0 = novo["template"]["containers"][0]
+    c0["env"] = [e for e in c0.get("env", []) if e["name"] != "VERSAO"] + [{"name": "VERSAO", "value": curto}]
+    diario("VERSAO_PUBLICANDO", de=anterior.rsplit(":", 1)[-1][:12], para=curto)
     try:
         G.implantar(SERVICO, novo)
         time.sleep(5)
         vermelhos = set()
         for _ in range(3):  # a revisão nova precisa responder; dá ~1 min para aquecer
             vermelhos = examinar() & EXAMES_DE_VERSAO
+            if not vermelhos and TIPO == "forma" and versao_no_ar() != curto:
+                vermelhos = {"versao"}  # quem responde não é a versão publicada
             if not vermelhos:
                 break
             time.sleep(20)
@@ -552,13 +613,108 @@ def publicar_versao(imagem):
         vermelhos = {f"publicação falhou: {type(e).__name__}"}
     if vermelhos:
         if revisao_antes:
-            G.trafego_para(SERVICO, revisao_antes)  # volta o tráfego para a versão que estava boa
+            try:
+                G.trafego_para(SERVICO, revisao_antes)  # volta o tráfego para a versão que estava boa
+            except G.ErroGcp as e:  # o Google acusa a revisão quebrada mesmo mudando só o tráfego (ensaio 30/11)
+                diario("TRAFEGO_AVISO", erro=str(e)[:200])
+        if G.revisao_servindo(SERVICO) != revisao_antes:  # a verdade é quem está servindo, não a resposta da chamada
+            diario("VERSAO_NAO_VOLTOU", servindo=G.revisao_servindo(SERVICO), esperada=revisao_antes)
+            return "NAO_VOLTOU", [f"versão {curto} falhou e a volta NÃO se confirmou: especialista chamado"]
         diario("VERSAO_VOLTOU", para=revisao_antes, motivo=sorted(vermelhos))
         return "VOLTOU", [f"versão {curto} falhou na saúde ({', '.join(sorted(vermelhos))}): voltou sozinho para a anterior"]
     mem_gravar(f"config/{SERVICO}.json", novo)  # daqui para frente, reconstruir usa a versão nova
     marcar_verde()
     diario("VERSAO_PUBLICADA", imagem=curto)
     return "PUBLICADA", [f"versão {curto} publicada e verde"]
+
+
+def atualizar_cuidado(digest):
+    """Troca a imagem DESTE job pela do digest (que tem de estar no repositório desta casa), manda a imagem nova
+    rodar um autoteste e só fica com ela se o autoteste confirmar. Senão, volta a imagem anterior.
+    Devolve (ATUALIZADO | JA | VOLTOU | RECUSADO, ações)."""
+    curto = digest.split(":")[1][:12]
+    try:
+        G.req("GET", f"https://artifactregistry.googleapis.com/v1/projects/{G.PROJETO}/locations/{G.REGIAO}/"
+                     f"repositories/imperium/dockerImages/medicus@{digest}")
+    except G.ErroGcp as e:
+        diario("CUIDADO_RECUSADO", motivo=f"imagem não encontrada ({e.status})")
+        return "RECUSADO", [f"cuidado {curto} recusado: a imagem não está no repositório desta casa"]
+    url = f"{G.RUN}/projects/{G.PROJETO}/locations/{G.REGIAO}/jobs/{os.environ['CLOUD_RUN_JOB']}"
+    nova = f"{G.REGIAO}-docker.pkg.dev/{G.PROJETO}/imperium/medicus@{digest}"
+    anterior = G.req("GET", url)["template"]["template"]["containers"][0]["image"]
+    if anterior == nova:
+        return "JA", [f"cuidado {curto} já estava nesta casa"]
+
+    def trocar(img):
+        job = G.req("GET", url)
+        job["template"]["template"]["containers"][0]["image"] = img
+        G._esperar(G.req("PATCH", url, job))
+    trocar(nova)
+    senha = secrets.token_hex(8)  # uso único: resultado velho nunca vale como novo
+    try:
+        G._esperar(G.req("POST", f"{url}:run", {"overrides": {"containerOverrides": [{"args": ["autoteste", senha]}]}}))
+        marca, _ = mem_ler(f"cuidado/autoteste-{senha}.json")
+        ok = bool(marca and marca.get("ok") is True)
+    except Exception:  # noqa: BLE001 — imagem nova que nem roda também é "não passou"
+        ok = False
+    if not ok:
+        trocar(anterior)
+        diario("CUIDADO_VOLTOU", para=anterior.rsplit(":", 1)[-1][:12], tentou=curto)
+        return "VOLTOU", [f"cuidado {curto} não passou no autoteste: voltou sozinho para o anterior"]
+    diario("CUIDADO_ATUALIZADO", de=anterior.rsplit(":", 1)[-1][:12], para=curto)
+    return "ATUALIZADO", [f"cuidado {curto} instalado e autotestado"]
+
+
+def mudar_aparelhos(cmd):
+    """Inclui um aparelho novo da equipe (pedido com a digital de um aparelho JÁ aceito) ou revoga um. Nunca deixa a
+    casa sem nenhum aparelho válido; aparelho revogado não volta (cadastra-se de novo e ganha outro cid)."""
+    cfg = json.loads(G.segredo("imperium-chaves"))
+    revogadas = set(cfg.get("revogadas", []))
+    if cmd["acao"] == "aparelho":
+        n = cmd["novo"]
+        if n["cid"] in revogadas:
+            return False, f"aparelho {n['quem']} foi revogado e não volta: cadastre de novo na cabine"
+        if n["cid"] in cfg["chaves"]:
+            return True, f"aparelho {n['quem']} já estava aceito"
+        cfg["chaves"][n["cid"]] = n["pem"]
+        motivo = f"aparelho {n['quem']} aceito"
+    else:
+        ativos = set(cfg["chaves"]) - revogadas
+        if cmd["alvo"] not in ativos:
+            return True, "esse aparelho já não valia aqui"
+        if len(ativos) <= 1:
+            return False, "recusado: seria o último aparelho e a casa ficaria sem ninguém para pedir cuidados"
+        cfg["revogadas"] = sorted(revogadas | {cmd["alvo"]})
+        motivo = "aparelho revogado"
+    G.segredo_novo("imperium-chaves", json.dumps(cfg))
+    diario("APARELHOS", acao=cmd["acao"], cid=(cmd.get("alvo") or cmd["novo"]["cid"])[:12])
+    return True, motivo
+
+
+def aplicar_licenca(n):
+    """Grava o limite no modelo da Central e republica. Só vale (e só fica no modelo) se a Central no ar CONFIRMAR o
+    número em /saude/versao. A licença não mexe em quem já tem acesso: só trava quem é novo."""
+    if TIPO != "forma":
+        diario("LICENCA_RECUSADA", motivo="Central sem Pessoas")
+        return "RECUSADA", ["licença recusada: esta Central não tem Pessoas"]
+    novo = json.loads(json.dumps(modelo()))
+    c0 = novo["template"]["containers"][0]
+    c0["env"] = [e for e in c0.get("env", []) if e["name"] != "FORMA_LIMITE_PESSOAS"] + [
+        {"name": "FORMA_LIMITE_PESSOAS", "value": str(n)}]
+    G.implantar(SERVICO, novo)
+    for _ in range(4):
+        st, r = tentar(lambda: http_forma("/saude/versao"), 2) or (0, {})
+        if r.get("limite") == n:
+            mem_gravar(f"config/{SERVICO}.json", novo)  # reconstruir/republicar mantém a licença
+            diario("LICENCA", usuarios=n)
+            return "APLICADA", [f"licença: {n} usuários (confirmada pela Central)"]
+        time.sleep(15)
+    diario("LICENCA_NAO_CONFIRMADA", usuarios=n)
+    return "NAO_CONFIRMADA", [f"licença {n} não confirmada pela Central: especialista chamado"]
+
+
+def versao_no_ar():
+    return (tentar(lambda: http_forma("/saude/versao"), 2) or (0, {}))[1].get("versao")
 
 
 # ───────── trava: duas rondas nunca consertam ao mesmo tempo ─────────
@@ -630,6 +786,15 @@ if __name__ == "__main__":
             except Exception as e:  # noqa: BLE001
                 print("SONDA", caminho, "ERRO", type(e).__name__, str(e)[:200], flush=True)
         sys.exit(0)
+    if sys.argv[1:2] == ["autoteste"] and len(sys.argv) == 3:  # imagem nova provando que roda (pedida pelo cuidado atual)
+        try:
+            examinar()  # só lê: o teste é "o código novo examina a casa", não "a casa está verde"
+            ok = True
+        except Exception as e:  # noqa: BLE001
+            diario("AUTOTESTE_FALHOU", erro=f"{type(e).__name__}: {str(e)[:200]}")
+            ok = False
+        G.criar_se_novo(BUCKET, f"cuidado/autoteste-{sys.argv[2][:32]}.json", json.dumps({"ok": ok, "t": time.time()}).encode())
+        sys.exit(0 if ok else 1)
     if sys.argv[1:] == ["preparar"]:
         preparar()
         desfecho, acoes, manuais = "PREPARADO", [], []

@@ -23,8 +23,7 @@ AQUI = pathlib.Path(__file__).resolve().parent
 REG = "southamerica-east1"  # São Paulo
 NEON = "https://console.neon.tech/api/v2"
 IMC = json.loads((AQUI / "imcorptec.json").read_text())
-TOTAL = 9
-RESP = None  # modo tela: as respostas chegam pela entrada padrão (python3 instalar.py --respostas)
+TOTAL = 10
 
 
 def passo(n, t):
@@ -151,17 +150,16 @@ GRANT SELECT, INSERT ON lancamentos TO {papel};
 GRANT USAGE ON SEQUENCE lancamentos_id_seq TO {papel};
 INSERT INTO usuarios VALUES ('vigia', '\\x{sal.hex()}'::bytea, '\\x{hash_.hex()}'::bytea)
   ON CONFLICT (login) DO UPDATE SET sal = EXCLUDED.sal, hash = EXCLUDED.hash;
+GRANT CREATE ON SCHEMA public TO {papel};
+CREATE TABLE IF NOT EXISTS c_forma_acta (seq bigserial, _id text PRIMARY KEY, doc jsonb NOT NULL, txt text NOT NULL);
+GRANT SELECT, INSERT ON c_forma_acta TO {papel};
+GRANT USAGE ON SEQUENCE c_forma_acta_seq_seq TO {papel};
 INSERT INTO lancamentos(descricao, valor_centavos)
   SELECT 'abertura da casa IMPERIUM', 0 WHERE NOT EXISTS (SELECT 1 FROM lancamentos);
 """
 
 
-def perguntar(texto, padrao=None, valida=None, oculto=False, campo=None):
-    if RESP is not None:
-        v = str(RESP.get(campo) or padrao or "").strip()
-        if valida and not valida(v):
-            falha(f"falta ou não serve na tela: {campo}", "corrija na tela e clique em Tentar de novo")
-        return v
+def perguntar(texto, padrao=None, valida=None, oculto=False):
     while True:
         v = (getpass.getpass(texto) if oculto else input(texto)).strip() or (padrao or "")
         if not valida or valida(v):
@@ -169,10 +167,94 @@ def perguntar(texto, padrao=None, valida=None, oculto=False, campo=None):
         print("   não entendi, tente de novo")
 
 
+def identidade_porteiro(num):
+    """Cria a conta do porteiro Google (IAP) no projeto. Chamada direta à API: não depende do 'gcloud beta'
+    (no Mac ele não vem instalado e o gcloud travava tentando baixá-lo — ensaio de 30/11)."""
+    tok = g("auth", "print-access-token").stdout.strip()
+    url = f"https://serviceusage.googleapis.com/v1beta1/projects/{num}/services/iap.googleapis.com:generateServiceIdentity"
+    for i in range(5):
+        try:
+            rq = urllib.request.Request(url, data=b"{}", method="POST",
+                                        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"})
+            urllib.request.urlopen(rq, timeout=60).read()
+            return
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as e:
+            if i == 4:
+                falha("o Google não criou a conta do porteiro", str(getattr(e, "code", e))[:200])
+            time.sleep(10)
+
+
+def porteiro_papel(pid, servico, membro, papel):
+    g("iap", "web", "add-iam-policy-binding", f"--member={membro}", f"--role={papel}", f"--region={REG}",
+      "--resource-type=cloud-run", f"--service={servico}", projeto=pid, tentativas=4)
+
+
+def liberar_dominio(pid):
+    """Regra da organização "só e-mails do nosso domínio" (empresas com Google Workspace). Abre a exceção SÓ neste
+    projeto. Quem entra continua sendo a lista de Pessoas. Sem poder para isso: explica para o TI e segue."""
+    pol = g("resource-manager", "org-policies", "describe", "iam.allowedPolicyMemberDomains", "--effective",
+            projeto=pid, js=True, checar=False)
+    lp = (pol or {}).get("listPolicy", {}) if isinstance(pol, dict) else {}
+    if not (lp.get("allowedValues") or lp.get("allValues") == "DENY"):
+        print("   e-mails de fora: a sua conta não tem a regra de domínio (nada a liberar)")
+        return
+    arq = pathlib.Path.home() / ".imperium-dominio.yaml"
+    arq.write_text("constraint: constraints/iam.allowedPolicyMemberDomains\nlistPolicy:\n  allValues: ALLOW\n")
+    try:
+        r = g("resource-manager", "org-policies", "set-policy", str(arq), projeto=pid, checar=False)
+    finally:
+        arq.unlink()
+    if r.returncode == 0:
+        print("   e-mails de fora: exceção aberta SÓ neste projeto (o resto da sua empresa continua fechado)")
+        return
+    print("   ⚠ A sua empresa só permite e-mails do próprio domínio e esta conta não pode abrir exceção.\n"
+          "     A casa fica pronta assim mesmo (entram só e-mails da empresa). Para liberar os de fora, o\n"
+          "     administrador do Google da empresa roda, uma vez, no Cloud Shell:\n"
+          "     printf 'constraint: constraints/iam.allowedPolicyMemberDomains\\nlistPolicy:\\n  allValues: ALLOW\\n' "
+          f"> d.yaml && gcloud resource-manager org-policies set-policy d.yaml --project={pid}")
+
+
+def oauth_proprio(pid, servico):
+    """Login para e-mails de fora: o Google exige um "cliente OAuth" do próprio projeto (passo à mão, uma vez).
+    O ID e a chave vão direto ao porteiro da SUA Central; nada sai da sua conta."""
+    atual = g("iap", "settings", "get", "--resource-type=cloud-run", f"--service={servico}", f"--region={REG}",
+              projeto=pid, js=True, checar=False)
+    if ((atual or {}).get("accessSettings") or {}).get("oauthSettings", {}).get("clientId"):
+        print("   login para e-mails de fora: já configurado")
+        return
+    c = "https://console.cloud.google.com/auth"
+    print(f"""
+   Agora o LOGIN para e-mails de fora (uns 5 minutos, só desta vez). Siga também o painel do tutorial:
+     1. Abra {c}/overview?project={pid}  → "Começar" (Get started):
+        nome do app: IMPERIUM · e-mail de suporte: o seu · Público: EXTERNO · contato: o seu → Criar
+     2. Abra {c}/audience?project={pid}  → "Publicar app" (Publish app) → Confirmar
+        (fica "Em produção": quem entra continua sendo só quem está em Pessoas)
+     3. Abra {c}/clients/create?project={pid}  → Tipo: "Aplicativo da Web" · Nome: IMPERIUM → Criar
+        Aparece o "ID do cliente" e a "Chave secreta do cliente": deixe a janela aberta.""")
+    cid = perguntar("   Cole o ID do cliente (termina em .apps.googleusercontent.com): ",
+                    valida=lambda v: v.endswith(".apps.googleusercontent.com") and " " not in v)
+    segredo = perguntar("   Cole a chave secreta do cliente (ela NÃO aparece na tela): ", oculto=True,
+                        valida=lambda v: len(v) >= 8 and " " not in v)
+    arq = pathlib.Path.home() / ".imperium-oauth.yaml"
+    arq.write_text(f"accessSettings:\n  oauthSettings:\n    clientId: {cid}\n    clientSecret: {segredo}\n")
+    arq.chmod(0o600)
+    del segredo
+    try:
+        g("iap", "settings", "set", str(arq), "--resource-type=cloud-run", f"--service={servico}", f"--region={REG}",
+          projeto=pid, tentativas=3)
+    finally:
+        arq.unlink()
+    print(f"""
+     4. Na mesma janela do cliente, em "URIs de redirecionamento autorizados" → "Adicionar URI", cole:
+        https://iap.googleapis.com/v1/oauth/clientIds/{cid}:handleRedirect
+        e clique em Salvar.""")
+    perguntar("   Aperte Enter quando tiver salvo: ", padrao="ok")
+
+
 def main():
     print("═" * 60 + "\n  IMPERIUM — Fundatio: a sua Domus (casa) em uns 10 minutos\n" + "═" * 60)
     nome = perguntar("Nome curto da empresa (só letras minúsculas e números, ex.: padaria): ",
-                     valida=lambda v: re.fullmatch(r"[a-z][a-z0-9]{2,14}", v) is not None, campo="nome")
+                     valida=lambda v: re.fullmatch(r"[a-z][a-z0-9]{2,14}", v) is not None)
     est = json.loads(estado_arq(nome).read_text()) if estado_arq(nome).exists() else {"nome": nome}
 
     passo(1, "projeto na sua conta Google + faturamento")
@@ -186,10 +268,7 @@ def main():
         contas = [c for c in g("billing", "accounts", "list", "--filter=open=true", js=True)]
         if not contas:
             falha("sua conta ainda não tem faturamento", "faça o passo 1 do tutorial e rode de novo")
-        if len(contas) > 1 and RESP is not None:
-            conta = next((c for c in contas if c["name"].split("/")[-1] == RESP.get("conta")), None) or \
-                falha("escolha na tela qual conta de faturamento usar")
-        elif len(contas) > 1:
+        if len(contas) > 1:
             for i, c in enumerate(contas, 1):
                 print(f"   {i}. {c['displayName']}")
             k = int(perguntar("Qual conta de faturamento usar? (número): ",
@@ -205,8 +284,9 @@ def main():
     g("services", "enable", "run.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com",
       "secretmanager.googleapis.com", "cloudscheduler.googleapis.com", "iam.googleapis.com",
       "iamcredentials.googleapis.com", "storage.googleapis.com", "cloudresourcemanager.googleapis.com",
-      projeto=pid, tentativas=3)
+      "iap.googleapis.com", projeto=pid, tentativas=3)
     num = g("projects", "describe", pid, js=True)["projectNumber"]
+    identidade_porteiro(num)
     computa = f"{num}-compute@developer.gserviceaccount.com"
     print("   ok")
 
@@ -215,7 +295,7 @@ def main():
         chave = cofre_ler(pid, "neon-api").strip()
     else:
         chave = perguntar("Cole a chave do Neon (ela NÃO aparece na tela) e aperte Enter: ", oculto=True,
-                          valida=lambda v: len(v) > 20, campo="neon")
+                          valida=lambda v: len(v) > 20)
         neon(chave, "GET", "/projects?limit=1&org_id=" + urllib.parse.quote(_org(chave)))
         cofre_gravar(pid, "neon-api", chave)
     org = _org(chave)
@@ -246,13 +326,13 @@ def main():
     print("   ok")
 
     passo(4, "cofre: as chaves ficam guardadas na sua conta")
-    if not cofre_tem_valor(pid, f"{nome}-sessao"):
-        cofre_gravar(pid, f"{nome}-sessao", secrets.token_hex(32))
     if not cofre_tem_valor(pid, f"{nome}-vigia"):
         cofre_gravar(pid, f"{nome}-vigia", json.dumps({"login": "vigia", "senha": secrets.token_urlsafe(24)}))
     vigia = json.loads(cofre_ler(pid, f"{nome}-vigia"))
     sal = secrets.token_bytes(16)
     preparo = sql_preparo(nome, sal, hashlib.scrypt(vigia.pop("senha").encode(), salt=sal, n=2**14, r=8, p=1))
+    if not cofre_tem_valor(pid, "central-chave"):  # a Central cifra com ela os segredos que guarda no banco
+        cofre_gravar(pid, "central-chave", base64.b64encode(secrets.token_bytes(32)).decode())
     cofre_gravar(pid, "medico-chave")  # vazio: a chave nasce DENTRO do médico, nem este instalador a vê
     print("   ok")
 
@@ -262,9 +342,15 @@ def main():
          checar=False).returncode:
         g("artifacts", "repositories", "create", "imperium", "--repository-format=docker", f"--location={REG}",
           projeto=pid, tentativas=3)
+    # imagens não crescem para sempre: guarda as 10 mais recentes de cada programa (a do ar e as de voltar), apaga o resto > 30 dias
+    pol = pathlib.Path.home() / ".imperium-limpeza.json"
+    pol.write_text('[{"name": "guardar-10-recentes", "action": {"type": "Keep"}, "mostRecentVersions": {"keepCount": 10}}, {"name": "apagar-velhas", "action": {"type": "Delete"}, "condition": {"olderThan": "30d"}}]')
+    g("artifacts", "repositories", "set-cleanup-policies", "imperium", f"--location={REG}", f"--policy={pol}", "--no-dry-run",
+      projeto=pid, tentativas=3)
+    pol.unlink()
     repo = f"{REG}-docker.pkg.dev/{pid}/imperium"
     img = {}
-    for parte in ("central", "medicus"):
+    for parte in ("boas_vindas", "medicus"):
         g("builds", "submit", str(AQUI / parte), f"--tag={repo}/{parte}:v1", f"--region={REG}", projeto=pid,
           tentativas=3, pausa=30)
         dig = g("artifacts", "docker", "images", "describe", f"{repo}/{parte}:v1", projeto=pid,
@@ -272,26 +358,40 @@ def main():
         img[parte] = f"{repo}/{parte}@{dig}"
         print(f"   {parte}: pronto")
 
-    passo(6, "a Central de boas-vindas (o médico já cuida dela desde o 1º minuto)")
+    passo(6, "a Central de boas-vindas, atrás do porteiro Google")
     servico = f"central-{nome}"
-    for s in (f"{nome}-db", f"{nome}-sessao"):
-        papel_cofre(pid, s, f"serviceAccount:{computa}", "roles/secretmanager.secretAccessor")
-    seg = {"DATABASE_URL": f"{nome}-db", "SEGREDO_SESSAO": f"{nome}-sessao"}
-    g("run", "deploy", servico, f"--image={img['central']}", f"--region={REG}", "--no-allow-unauthenticated",
-      "--min-instances=0", "--max-instances=2", "--memory=512Mi", "--cpu=1", "--concurrency=20", "--timeout=30",
-      "--set-secrets=" + ",".join(f"{k}={v}:latest" for k, v in seg.items()), "--set-env-vars=VERSAO=v1",
-      projeto=pid, tentativas=3, pausa=20)
+    medico = f"medicus-{nome}@{pid}.iam.gserviceaccount.com"
+    dono = g("config", "get-value", "account").stdout.strip().lower()
+    url = f"https://{servico}-{num}.{REG}.run.app"
+    for s_ in (f"{nome}-db", "central-chave"):
+        papel_cofre(pid, s_, f"serviceAccount:{computa}", "roles/secretmanager.secretAccessor")
+    # O MESMO modelo das Centrais da Forma: a Central de verdade chega depois só trocando a imagem (entrega assinada)
+    env = {"FORMA_PORTEIRO": "iap", "FORMA_IAP_AUD": f"/projects/{num}/locations/{REG}/services/{servico}",
+           "FORMA_ADMINS": dono, "FORMA_MEDICO": medico, "NEOTASS_WORKER": "on", "PUBLIC_APP_URL": url,
+           "CENTRAL": servico, "VERSAO": img["boas_vindas"].rsplit(":", 1)[1][:12]}
+    seg = {"DATABASE_URL": f"{nome}-db", "NEOTASS_CHAVE_SEGREDOS": "central-chave"}
+    g("run", "deploy", servico, f"--image={img['boas_vindas']}", f"--region={REG}", "--no-allow-unauthenticated", "--iap",
+      f"--service-account={computa}", "--min-instances=0", "--max-instances=2", "--memory=1Gi", "--cpu=1",
+      "--concurrency=40", "--timeout=60", "--set-env-vars=" + ",".join(f"{k}={v}" for k, v in env.items()),
+      "--set-secrets=" + ",".join(f"{k}={v}:latest" for k, v in seg.items()), projeto=pid, tentativas=3, pausa=20)
     g("run", "services", "update-traffic", servico, "--to-latest", f"--region={REG}", projeto=pid)
-    modelo = {"ingress": "INGRESS_TRAFFIC_ALL", "template": {
+    g("run", "services", "add-iam-policy-binding", servico, f"--region={REG}", "--role=roles/run.invoker",
+      f"--member=serviceAccount:service-{num}@gcp-sa-iap.iam.gserviceaccount.com", projeto=pid, tentativas=4)
+    # dono entra; a Central administra SÓ o próprio porteiro (Pessoas põe/tira e-mails)
+    for membro, papel in ((f"user:{dono}", "roles/iap.httpsResourceAccessor"), (f"serviceAccount:{computa}", "roles/iap.admin")):
+        porteiro_papel(pid, servico, membro, papel)
+    # a fábrica da IMCORPTEC pode ENTREGAR imagem no seu repositório (não publica: só o Medicus, com digital)
+    g("artifacts", "repositories", "add-iam-policy-binding", "imperium", f"--location={REG}",
+      f"--member=serviceAccount:{IMC['fabrica']}", "--role=roles/artifactregistry.writer", projeto=pid, tentativas=4)
+    modelo = {"ingress": "INGRESS_TRAFFIC_ALL", "iapEnabled": True, "template": {
         "serviceAccount": computa, "scaling": {"minInstanceCount": 0, "maxInstanceCount": 2},
-        "maxInstanceRequestConcurrency": 20, "timeout": "30s",
-        "containers": [{"image": img["central"], "env": [{"name": "VERSAO", "value": "v1"}] + [
+        "maxInstanceRequestConcurrency": 40, "timeout": "60s",
+        "containers": [{"image": img["boas_vindas"], "env": [{"name": k, "value": v} for k, v in env.items()] + [
             {"name": k, "valueSource": {"secretKeyRef": {"secret": v, "version": "latest"}}} for k, v in seg.items()],
-            "resources": {"limits": {"cpu": "1", "memory": "512Mi"}}}]}}
+            "resources": {"limits": {"cpu": "1", "memory": "1Gi"}}}]}}
     print("   ok")
 
-    passo(7, "o Medicus (o médico): mora na sua conta e cuida de tudo sozinho")
-    medico = f"medicus-{nome}@{pid}.iam.gserviceaccount.com"
+    passo(7, "o cuidado automático da IMCORPTEC: confere a sua casa a cada 5 minutos")
     agendador = f"vigilia-{nome}@{pid}.iam.gserviceaccount.com"
     for conta_, desc in ((f"medicus-{nome}", "IMPERIUM Medicus"), (f"vigilia-{nome}", "IMPERIUM Vigilia (agenda da ronda)")):
         if g("iam", "service-accounts", "describe", f"{conta_}@{pid}.iam.gserviceaccount.com", projeto=pid,
@@ -309,7 +409,8 @@ def main():
     cofre_gravar(pid, "imperium-chaves")
     for s in ("neon-admin", "neon-api", f"{nome}-db", f"{nome}-vigia", "imperium-chaves", "medico-chave"):
         papel_cofre(pid, s, m, "roles/secretmanager.secretAccessor")
-    for s in (f"{nome}-db", "medico-chave"):  # trocar a senha do banco; criar a própria chave de assinatura
+    # trocar a senha do banco; criar a própria chave de assinatura; incluir/revogar aparelhos da equipe (com digital)
+    for s in (f"{nome}-db", "medico-chave", "imperium-chaves"):
         papel_cofre(pid, s, m, "roles/secretmanager.secretVersionManager")
     papel_projeto(pid, m, "roles/run.developer")
     papel_projeto(pid, m, "roles/run.invoker")
@@ -317,38 +418,61 @@ def main():
       "--role=roles/artifactregistry.reader", projeto=pid, tentativas=4)
     g("iam", "service-accounts", "add-iam-policy-binding", computa, f"--member={m}",
       "--role=roles/iam.serviceAccountUser", projeto=pid, tentativas=4)
+    # o Medicus examina a Central passando pelo porteiro com um JWT assinado por ele mesmo (doc do IAP)
+    g("iam", "service-accounts", "add-iam-policy-binding", medico, f"--member={m}",
+      "--role=roles/iam.serviceAccountTokenCreator", projeto=pid, tentativas=4)
+    porteiro_papel(pid, servico, m, "roles/iap.httpsResourceAccessor")
     job = f"medicus-{nome}"
     g("run", "jobs", "deploy", job, f"--image={img['medicus']}", f"--region={REG}", f"--service-account={medico}",
-      f"--set-env-vars=BUCKET={memoria},CAIXA={caixa},MURAL={mural},PROJETO={pid},REGIAO={REG},CLIENTE={nome}",
+      f"--set-env-vars=BUCKET={memoria},CAIXA={caixa},MURAL={mural},PROJETO={pid},REGIAO={REG},CLIENTE={nome},TIPO_CENTRAL=forma",
       "--max-retries=0", "--task-timeout=900", "--memory=512Mi", projeto=pid, tentativas=3, pausa=20)
     print("   ok")
 
-    passo(8, "acesso da IMCORPTEC (restrito: ver, pedir e disparar o médico — nada de senha)")
-    print("   Aparelhos da IMCORPTEC que poderão PEDIR ações ao médico (sempre com digital):")
-    for a in IMC["aparelhos"]:
-        print(f"     • {a['quem']} — aparelho {a['cid'][:12]}…")
-    ok = perguntar("   Autorizar esses aparelhos? [s/n]: ", valida=lambda v: v.lower() in ("s", "n"), campo="aparelhos").lower() == "s"
-    cofre_gravar(pid, "imperium-chaves", json.dumps({
-        "rp_id": IMC["rp_id"], "origem": IMC["origem"], "revogadas": [],
-        "chaves": {a["cid"]: a["pem"] for a in IMC["aparelhos"]} if ok else {}}))
+    passo(8, "acesso da IMCORPTEC (restrito: ver como a casa está e pedir cuidados, sempre com digital — nada de senha)")
+    atuais = json.loads(cofre_ler(pid, "imperium-chaves")) if cofre_tem_valor(pid, "imperium-chaves") else {}
+    if atuais.get("chaves"):  # rodar de novo NÃO regrava: aparelhos aceitos/revogados depois continuam como estão
+        print(f"   aparelhos já autorizados ({len(set(atuais['chaves']) - set(atuais.get('revogadas', [])))} valendo): mantidos")
+    else:
+        print("   Aparelhos da IMCORPTEC que poderão PEDIR cuidados na sua casa (sempre com digital):")
+        for a in IMC["aparelhos"]:
+            print(f"     • {a['quem']} — aparelho {a['cid'][:12]}…")
+        ok = perguntar("   Autorizar esses aparelhos? [s/n]: ", valida=lambda v: v.lower() in ("s", "n")).lower() == "s"
+        cofre_gravar(pid, "imperium-chaves", json.dumps({
+            "rp_id": IMC["rp_id"], "origem": IMC["origem"], "revogadas": [],
+            "chaves": {a["cid"]: a["pem"] for a in IMC["aparelhos"]} if ok else {}}))
     cab = f"serviceAccount:{IMC['cabine']}"
     papel_balde(pid, mural, cab, "roles/storage.objectViewer")
     papel_balde(pid, caixa, cab, "roles/storage.objectCreator")
     g("run", "jobs", "add-iam-policy-binding", job, f"--region={REG}", f"--member={cab}",
       "--role=roles/run.jobsExecutor", projeto=pid, tentativas=4)
     email = est.get("email") or perguntar("   E-mail da IMCORPTEC que vai acompanhar (veio na mensagem): ",
-                                          valida=lambda v: re.fullmatch(r"[a-z0-9._%+-]+@imcorptec\.com\.br", v.lower()) is not None,
-                                          campo="email").lower()
+                                          valida=lambda v: re.fullmatch(r"[a-z0-9._%+-]+@imcorptec\.com\.br", v.lower()) is not None).lower()
     papel_projeto(pid, f"user:{email}", "roles/viewer")  # olhar: não lê senha nem dado do banco
     est["email"] = email
     guardar(nome, est)
     print("   ok")
 
-    passo(9, "primeira Vigilia (ronda) do Medicus (2–3 min)")
+    passo(9, "quem pode entrar na sua Central")
+    print("   Entra só quem você puser em Pessoas, dentro da licença do contrato.")
+    fora = est.get("fora") or perguntar("   Vai entrar alguém com e-mail de FORA da sua empresa (Gmail, outra empresa, "
+                                        "a IMCORPTEC)? [s/n]: ", valida=lambda v: v.lower() in ("s", "n")).lower()
+    est["fora"] = fora
+    guardar(nome, est)
+    if fora == "s":
+        liberar_dominio(pid)
+        oauth_proprio(pid, servico)
+    print("   ok")
+
+    passo(10, "primeira verificação completa da casa (2–3 min)")
     g("run", "jobs", "execute", job, "--args=preparar", f"--region={REG}", "--wait", projeto=pid, tentativas=3,
       pausa=30)
     g("run", "jobs", "execute", job, "--args=marcar", f"--region={REG}", "--wait", projeto=pid, tentativas=2)
     papel_projeto(pid, f"serviceAccount:{agendador}", "roles/run.invoker")
+    # atualizar o próprio cuidado (comando assinado): trocar a imagem DESTE job e rodá-lo em autoteste — só nele mesmo
+    g("iam", "service-accounts", "add-iam-policy-binding", medico, f"--member=serviceAccount:{medico}",
+      "--role=roles/iam.serviceAccountUser", projeto=pid, tentativas=4)
+    g("run", "jobs", "add-iam-policy-binding", job, f"--region={REG}", f"--member=serviceAccount:{medico}",
+      "--role=roles/run.jobsExecutorWithOverrides", projeto=pid, tentativas=4)
     uri = f"https://run.googleapis.com/v2/projects/{pid}/locations/{REG}/jobs/{job}:run"
     acao = "update" if g("scheduler", "jobs", "describe", f"vigilia-{nome}", f"--location={REG}", projeto=pid,
                          checar=False).returncode == 0 else "create"
@@ -359,13 +483,14 @@ def main():
     pub = g("storage", "cat", f"gs://{mural}/chave_publica.pem", projeto=pid).stdout
     ver = json.loads(json.loads(g("storage", "cat", f"gs://{mural}/{nome}.json", projeto=pid).stdout)["corpo"])
     if ver["desfecho"] != "RESOLVIDO":
-        falha("o médico achou problema na primeira ronda", f"veredito: {ver['desfecho']} {ver['vermelhos']}")
+        falha("a primeira verificação achou um problema", f"veredito: {ver['desfecho']} {ver['vermelhos']}")
     codigo = "IMPERIUM1." + base64.urlsafe_b64encode(json.dumps({
         "nome": nome, "projeto": pid, "regiao": REG, "mural": mural, "caixa": caixa, "job": job,
         "medico_pub": pub}, separators=(",", ":")).encode()).decode()
     est["codigo"] = codigo
     guardar(nome, est)
-    print("\n" + "═" * 60 + "\n  ✅ DOMUS PRONTA. O Medicus já está de ronda (Vigilia) a cada 5 minutos.\n"
+    print("\n" + "═" * 60 + "\n  ✅ DOMUS PRONTA. A sua casa já está sendo verificada a cada 5 minutos.\n"
+          f"  Endereço da sua Central (entre com a sua conta Google): {url}\n"
           "  Copie a TESSERA (o código de entrega) abaixo, inteira, e mande para a IMCORPTEC:\n" + "═" * 60)
     print(f"\n{codigo}\n")
 
@@ -378,8 +503,6 @@ def _org(chave):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--respostas"]:
-        RESP = json.loads(sys.stdin.readline() or "{}")
     try:
         main()
     except KeyboardInterrupt:
