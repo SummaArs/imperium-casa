@@ -98,6 +98,23 @@ def esperar_ops(ops):
             time.sleep(1)
 
 
+LIMITE_CAPACIDADE = 0.85
+
+
+def exame_capacidade():
+    """Banco perto do limite do plano (Neon: grátis ≈ 512 MB; cheio = gravações FALHAM). A 85% avisa o cliente a subir o
+    plano ANTES de parar. Sem dado do Neon, não acusa (falha do Neon é do exame 'banco'; alarme falso é ruído)."""
+    try:
+        limite = np()["project"].get("branch_logical_size_limit_bytes")
+        usado = branch_padrao().get("logical_size")
+    except Exception:  # noqa: BLE001
+        return set()
+    if isinstance(limite, int) and isinstance(usado, int) and limite > 0 and usado >= LIMITE_CAPACIDADE * limite:
+        diario("CAPACIDADE", usado_mb=usado // 2**20, limite_mb=limite // 2**20)
+        return {"capacidade"}
+    return set()
+
+
 def branch_padrao():
     return next(b for b in np("/branches")["branches"] if b.get("default"))
 
@@ -235,7 +252,7 @@ def examinar_forma():
     for nome in INT.soltar(lista):  # alguém consertou: solta sozinho
         http_forma("/saude/remedio", "POST", {"integracao": nome, "acao": "SOLTAR"})
         diario("SOLTOU", integracao=nome)
-    return INT.exames(lista) | exame_ostium()
+    return INT.exames(lista) | exame_ostium() | exame_capacidade()
 
 
 # ───────── Ostium: a porta pública do webhook (só existe se abrir_ostium.py guardou o modelo dela) ─────────
@@ -352,7 +369,7 @@ def examinar_sql_completo():
         v |= {"versao", "vigia"}
     elif not busca:
         v.add("vigia")
-    return v
+    return v | exame_capacidade()
 
 
 # ───────── remédios ─────────
