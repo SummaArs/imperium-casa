@@ -461,7 +461,8 @@ def main():
         ok = perguntar("   Autorizar esses aparelhos? [s/n]: ", valida=lambda v: v.lower() in ("s", "n")).lower() == "s"
         cofre_gravar(pid, "imperium-chaves", json.dumps({
             "rp_id": IMC["rp_id"], "origem": IMC["origem"], "revogadas": [],
-            "chaves": {a["cid"]: a["pem"] for a in IMC["aparelhos"]} if ok else {}}))
+            "chaves": {a["cid"]: a["pem"] for a in IMC["aparelhos"]} if ok else {},
+            "contas": {a["cid"]: a["conta"] for a in IMC["aparelhos"] if ok and a.get("conta")}}))  # "3 pessoas" = 3 contas
     cab = f"serviceAccount:{IMC['cabine']}"
     papel_balde(pid, mural, cab, "roles/storage.objectViewer")
     papel_balde(pid, caixa, cab, "roles/storage.objectCreator")

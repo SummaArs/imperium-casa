@@ -504,6 +504,7 @@ def comando_multi(cmd_b64, assinaturas_b64):
     cfg = json.loads(G.segredo("imperium-chaves"))
     p = PORT.Porteiro(CLIENTE, cfg["chaves"], cfg["rp_id"], cfg["origem"], memoria=MemoriaGcs())
     p.revogadas = set(cfg.get("revogadas", []))
+    p.contas = cfg.get("contas", {})  # "3 pessoas" = 3 CONTAS diferentes, não 3 aparelhos
     try:
         cmd = p.verificar_multi(base64.urlsafe_b64decode(cmd_b64),
                                 [json.loads(base64.urlsafe_b64decode(a)) for a in assinaturas_b64], int(time.time()))
@@ -710,7 +711,8 @@ def mudar_aparelhos(cmd):
         if n["cid"] in cfg["chaves"]:
             return True, f"aparelho {n['quem']} já estava aceito"
         cfg["chaves"][n["cid"]] = n["pem"]
-        motivo = f"aparelho {n['quem']} aceito"
+        cfg.setdefault("contas", {})[n["cid"]] = n["conta"]  # o aparelho fica preso à conta de quem cadastrou
+        motivo = f"aparelho {n['quem']} ({n['conta']}) aceito"
     else:
         ativos = set(cfg["chaves"]) - revogadas
         if cmd["alvo"] not in ativos:

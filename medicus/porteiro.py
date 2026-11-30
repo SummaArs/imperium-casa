@@ -72,6 +72,7 @@ class Porteiro:
         self.cliente, self.rp_id, self.origem = cliente, rp_id, origem
         self.chaves = {cid: _pem(pem) for cid, pem in chaves.items()}
         self.revogadas = set()
+        self.contas = {}  # cid → conta de quem cadastrou (aparelhos antigos sem conta contam como 1 pessoa cada)
         # memória de nonces/contadores: NUNCA no banco do cliente (voltar o banco no tempo a apagaria)
         self.mem = memoria or MemoriaSqlite(banco)
 
@@ -173,8 +174,10 @@ class Porteiro:
                 if anterior is not None and (contador or anterior) and contador <= anterior:
                     continue  # aparelho clonado não conta
                 validas[cid] = contador  # o mesmo aparelho duas vezes conta UMA
-            if len(validas) < MULTI[cmd["acao"]]:
-                raise Recusa(f"faltam digitais: {len(validas)} de {MULTI[cmd['acao']]} aparelhos diferentes")
+            pessoas = {self.contas.get(cid, f"aparelho:{cid}") for cid in validas}  # 1 pessoa com 3 aparelhos = 1
+            if len(pessoas) < MULTI[cmd["acao"]]:
+                raise Recusa(f"faltam digitais: {len(pessoas)} de {MULTI[cmd['acao']]} pessoas diferentes "
+                             f"({len(validas)} aparelho(s) válido(s))")
             if not self.mem.usar_nonce(cmd["nonce"]):
                 raise Recusa("comando repetido")
             for cid, contador in validas.items():
@@ -209,9 +212,15 @@ class MemoriaSqlite:
         self.db.execute("INSERT INTO contador VALUES (?, ?) ON CONFLICT(cid) DO UPDATE SET n = excluded.n", (cid, n))
 
 
+CONTA_IMC = re.compile(r"^[a-z0-9._%+-]+@imcorptec\.com\.br$")
+
+
 def aparelho_valido(n):
-    """{cid, pem, quem}: cid simples, chave PÚBLICA P-256 de verdade (a mesma que a passkey gera), nome curto."""
-    if not (isinstance(n, dict) and set(n) == {"cid", "pem", "quem"} and all(type(n[k]) is str for k in n)):
+    """{cid, pem, quem, conta}: cid simples, chave PÚBLICA P-256 de verdade (a mesma que a passkey gera), nome curto e a
+    CONTA @imcorptec de quem cadastrou (o aparelho fica preso a ela: "3 pessoas" conta contas, não aparelhos)."""
+    if not (isinstance(n, dict) and set(n) == {"cid", "pem", "quem", "conta"} and all(type(n[k]) is str for k in n)):
+        return False
+    if not CONTA_IMC.match(n["conta"]):
         return False
     if not (CID.match(n["cid"]) and len(n["quem"]) <= 60 and n["quem"].isprintable() and len(n["pem"]) <= 600):
         return False
