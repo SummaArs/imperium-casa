@@ -21,7 +21,7 @@ Depois de sair, **ninguém mais vigia nem conserta** a casa: isso passa a ser re
 2. **Apague o que é da IMCORPTEC.** No Cloud Shell, com a conta dona da casa, cole:
 
    ```sh
-   cd ~ && (git -C imperium-casa pull -q || git clone -q https://github.com/SummaArs/imperium-casa) && cd imperium-casa && python3 sair.py
+   git clone -q https://github.com/SummaArs/imperium-casa ~/imperium-casa 2>/dev/null; cd ~/imperium-casa && git fetch -q && git checkout -q origin/main && python3 sair.py
    ```
 
    Ele pergunta o nome curto da empresa, mostra tudo o que vai apagar e só apaga depois que você digitar `SAIR`.
