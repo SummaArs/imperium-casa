@@ -18,10 +18,11 @@ CAUSAS = ("cobranca", "banco_fora", "dados_corrompidos", "senha_app",
           # integrações externas (Omie, Monday…): o provedor muda, e o médico também cuida disso
           "chave_api_com_reserva", "contrato_conhecido", "chave_api_sem_reserva", "contrato_novo", "provedor_fora",
           "banco_perto_do_limite",  # o banco chega a 85% do limite do plano: o cliente precisa subir o plano
+          "gasto_acima",  # o banco passou do gasto combinado no mês (avisa; não para o sistema)
           "desconhecida")
 
 EXAMES = ("cobranca", "banco", "dados", "credencial", "servico", "container", "versao", "ostium",
-          "api_chave_reserva", "api_contrato_conhecido", "api_chave", "api_contrato", "api_fora", "capacidade", "vigia")
+          "api_chave_reserva", "api_contrato_conhecido", "api_chave", "api_contrato", "api_fora", "capacidade", "gasto", "vigia")
 
 # que exames cada causa deixa vermelhos (o que se enxerga de fora)
 EFEITO = {
@@ -39,6 +40,7 @@ EFEITO = {
     "contrato_novo": {"api_contrato"},                  # formato mudou de um jeito nunca visto
     "provedor_fora": {"api_fora"},                      # provedor fora do ar / castigo de consumo
     "banco_perto_do_limite": {"capacidade"},
+    "gasto_acima": {"gasto"},
     "desconhecida": {"vigia"},                                # tudo verde, mas o cliente não entra
 }
 
@@ -73,6 +75,7 @@ DECISAO = {
     "api_contrato": "SEGURAR",               # pausa SÓ essa integração; a fila guarda tudo; diagnóstico pronto
     "api_fora": "AGUARDAR_PROVEDOR",         # fila durável + disjuntor: volta sozinho
     "capacidade": "AVISAR_CLIENTE",          # depois dos consertos: só o cliente sobe o plano do banco
+    "gasto": "AVISAR_CLIENTE",               # depois dos consertos: avisa o gasto; nunca desliga o banco
     "vigia": "ESPECIALISTA",
 }
 TERMINAIS = {"AVISAR_CLIENTE", "AGUARDAR_PROVEDOR", "SEGURAR", "ESPECIALISTA"}

@@ -292,11 +292,39 @@ def ligar_pulso(pid, nome, url, servico, computa, imagem):
         g("run", "jobs", "add-iam-policy-binding", job, f"--region={REG}", f"--member={membro}", "--role=roles/run.invoker",
           projeto=pid, tentativas=4)
     uri = f"https://run.googleapis.com/v2/projects/{pid}/locations/{REG}/jobs/{job}:run"
-    acao = "update" if g("scheduler", "jobs", "describe", f"pulso-{nome}", f"--location={REG}", projeto=pid,
-                         checar=False).returncode == 0 else "create"
-    g("scheduler", "jobs", acao, "http", f"pulso-{nome}", f"--location={REG}", "--schedule=*/15 * * * *",
-      f"--uri={uri}", "--http-method=POST", f"--oauth-service-account-email={sa}",
-      "--oauth-token-scope=https://www.googleapis.com/auth/cloud-platform", projeto=pid, tentativas=3)
+    # (01/12) de 15 em 15 min só no expediente; fora dele, de hora em hora. Cada pulso deixa o banco ~5 min acordado:
+    # à noite, 4 por hora = banco acordado 35% da madrugada; 1 por hora = 9%. Trabalho novo não espera: a Central cutuca.
+    for agenda, quando in ((f"pulso-{nome}", "15,30,45 7-19 * * 1-5"), (f"pulso-hora-{nome}", "0 * * * *")):
+        acao = "update" if g("scheduler", "jobs", "describe", agenda, f"--location={REG}", projeto=pid,
+                             checar=False).returncode == 0 else "create"
+        g("scheduler", "jobs", acao, "http", agenda, f"--location={REG}", f"--schedule={quando}",
+          "--time-zone=America/Sao_Paulo", f"--uri={uri}", "--http-method=POST", f"--oauth-service-account-email={sa}",
+          "--oauth-token-scope=https://www.googleapis.com/auth/cloud-platform", projeto=pid, tentativas=3)
+
+
+ORCAMENTO_REAIS = 60  # Google normal da casa ≈ R$ 2–10/mês: R$ 60 só chega se algo mudou (CPU sempre ligada, laço preso)
+REGRAS_ORCAMENTO = ("--threshold-rule=percent=0.5", "--threshold-rule=percent=0.9", "--threshold-rule=percent=1.0",
+                    "--threshold-rule=percent=1.0,basis=forecasted-spend")
+
+
+def alarme_orcamento(pid, nome, reais=ORCAMENTO_REAIS):
+    """Alarme de gasto do Google na conta de cobrança DO CLIENTE, só para o projeto da casa: e-mail para quem administra
+    a cobrança em 50%, 90%, 100% e quando a PREVISÃO do mês passa de 100%. Só avisa (o Google não corta por orçamento).
+    Rodar de novo não duplica: mesmo valor = nada; valor novo = troca."""
+    g("services", "enable", "billingbudgets.googleapis.com", projeto=pid, tentativas=3)  # casa antiga não tinha a API
+    conta = g("billing", "projects", "describe", pid, js=True)["billingAccountName"].split("/")[-1]
+    moeda = g("billing", "accounts", "describe", conta, js=True).get("currencyCode", "BRL")
+    valor = reais if moeda == "BRL" else -(-reais * 10_000 // 55_501)  # conta em dólar: PTAX de 01/12/2026, para cima
+    titulo = f"IMPERIUM casa {nome}"
+    for b in g("billing", "budgets", "list", f"--billing-account={conta}", projeto=pid, js=True) or []:
+        if b.get("displayName") != titulo:
+            continue
+        if str(b.get("amount", {}).get("specifiedAmount", {}).get("units")) == str(valor):
+            return valor, moeda
+        g("billing", "budgets", "delete", b["name"], projeto=pid)
+    g("billing", "budgets", "create", f"--billing-account={conta}", f"--display-name={titulo}",
+      f"--budget-amount={valor}{moeda}", f"--filter-projects=projects/{pid}", *REGRAS_ORCAMENTO, projeto=pid, tentativas=3)
+    return valor, moeda
 
 
 def main():
@@ -336,7 +364,7 @@ def main():
     g("services", "enable", "run.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com",
       "secretmanager.googleapis.com", "cloudscheduler.googleapis.com", "iam.googleapis.com",
       "iamcredentials.googleapis.com", "storage.googleapis.com", "cloudresourcemanager.googleapis.com",
-      "iap.googleapis.com", projeto=pid, tentativas=3)
+      "iap.googleapis.com", "billingbudgets.googleapis.com", projeto=pid, tentativas=3)
     num = g("projects", "describe", pid, js=True)["projectNumber"]
     identidade_porteiro(num)
     abrir_para_imcorptec(pid, fora)
@@ -437,6 +465,8 @@ def main():
     g("artifacts", "repositories", "add-iam-policy-binding", "imperium", f"--location={REG}",
       f"--member=serviceAccount:{IMC['fabrica']}", "--role=roles/artifactregistry.writer", projeto=pid, tentativas=4)
     ligar_pulso(pid, nome, url, servico, computa, img["pulsus"])
+    v, m = alarme_orcamento(pid, nome)
+    print(f"   ok: alarme de gasto do Google em {m} {v}/mês (e-mail para quem administra a cobrança)")
     modelo = {"ingress": "INGRESS_TRAFFIC_ALL", "iapEnabled": True, "template": {
         "serviceAccount": computa, "scaling": {"minInstanceCount": 0, "maxInstanceCount": 2},
         "maxInstanceRequestConcurrency": 40, "timeout": "900s",  # 900 s: o pulso (fila + captação) cabe num pedido

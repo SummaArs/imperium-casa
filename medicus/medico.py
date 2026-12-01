@@ -115,6 +115,52 @@ def exame_capacidade():
     return set()
 
 
+# ───── freio e alarme de gasto do banco (01/12) ─────
+# Sem limite, o Neon pago cresce sozinho até 8–16 CU (doc do Neon): o custo máximo do cliente ficava indefinido.
+# Medido: a Central usa 0,25 CU. Freio = 0,25 a 1 CU (1 CU = 4 GB de RAM: 4× o que se usa, folga para pico) e o
+# banco dormindo quando ninguém usa. O alarme AVISA e não para: sistema parado custa mais ao cliente que a fatura.
+NEON_MIN_CU, NEON_MAX_CU = 0.25, 1
+NEON_CU_H_ALERTA = int(os.environ.get("NEON_CU_H_ALERTA", "180"))  # ≈ "mês pesado" da calculadora (12 usuários)
+
+
+def freio_banco():
+    """Põe e MANTÉM o freio em todo computador do banco (alguém mexeu no painel do Neon? volta na próxima ronda).
+    Só chama a API do Neon: não acorda o banco. Devolve os endpoints corrigidos."""
+    try:
+        eps = np("/endpoints").get("endpoints", [])
+    except Exception:  # noqa: BLE001 — Neon fora é o exame 'banco'; o freio tenta de novo na próxima ronda
+        return []
+    corrigidos = []
+    for ep in eps:
+        errado = {k: v for k, v in (("autoscaling_limit_min_cu", NEON_MIN_CU), ("autoscaling_limit_max_cu", NEON_MAX_CU))
+                  if ep.get(k) != v}
+        if isinstance(ep.get("suspend_timeout_seconds"), int) and ep["suspend_timeout_seconds"] < 0:
+            errado["suspend_timeout_seconds"] = 0  # -1 = nunca dorme (cobra 24 h); 0 = padrão do Neon (dorme em 5 min)
+        if not errado:
+            continue
+        try:
+            np(f"/endpoints/{ep['id']}", "PATCH", {"endpoint": errado})
+            corrigidos.append(ep["id"])
+        except Exception as e:  # noqa: BLE001
+            diario("FREIO_FALHOU", endpoint=ep.get("id"), erro=f"{type(e).__name__}: {str(e)[:200]}")
+    if corrigidos:
+        diario("FREIO_BANCO", endpoints=corrigidos, min_cu=NEON_MIN_CU, max_cu=NEON_MAX_CU)
+    return corrigidos
+
+
+def exame_gasto():
+    """Banco passou do combinado no mês (CU-hora desde o início do ciclo do Neon): avisa o cliente e a IMCORPTEC.
+    Sem dado do Neon, não acusa (alarme falso é ruído; Neon fora é o exame 'banco')."""
+    try:
+        seg = np()["project"].get("compute_time_seconds")
+    except Exception:  # noqa: BLE001
+        return set()
+    if NEON_CU_H_ALERTA > 0 and isinstance(seg, int) and seg >= NEON_CU_H_ALERTA * 3600:
+        diario("GASTO", cu_h=seg // 3600, alerta_cu_h=NEON_CU_H_ALERTA)
+        return {"gasto"}
+    return set()
+
+
 def branch_padrao():
     return next(b for b in np("/branches")["branches"] if b.get("default"))
 
@@ -268,7 +314,7 @@ def examinar_forma():
     for nome in INT.soltar(lista):  # alguém consertou: solta sozinho
         http_forma("/saude/remedio", "POST", {"integracao": nome, "acao": "SOLTAR"})
         diario("SOLTOU", integracao=nome)
-    return INT.exames(lista) | exame_ostium() | exame_capacidade()
+    return INT.exames(lista) | exame_ostium() | exame_capacidade() | exame_gasto()
 
 
 # ───────── Ostium: a porta pública do webhook (só existe se abrir_ostium.py guardou o modelo dela) ─────────
@@ -319,7 +365,9 @@ def remedio_api(acao, acoes):
 
 
 # ───────── ronda leve: não acordar o banco à toa ─────────
-COMPLETO_A_CADA = int(os.environ.get("COMPLETO_A_CADA_S", "1800"))  # exame completo no mínimo a cada 30 min
+COMPLETO_A_CADA = int(os.environ.get("COMPLETO_A_CADA_S", "10800"))  # parado: completo no mínimo a cada 3 h
+# (01/12) o pulso de hora em hora já acorda o banco; acordado, o exame completo sai de graça na ronda seguinte
+# (o banco fica 5 min acordado e a ronda é a cada 5 min). Os 3 h são só a rede de segurança.
 LEVE = {"modo": "completo"}
 
 
@@ -385,7 +433,7 @@ def examinar_sql_completo():
         v |= {"versao", "vigia"}
     elif not busca:
         v.add("vigia")
-    return v | exame_capacidade()
+    return v | exame_capacidade() | exame_gasto()
 
 
 # ───────── remédios ─────────
@@ -914,6 +962,8 @@ if __name__ == "__main__":
             try:
                 manuais = processar_caixa()
                 desfecho, acoes = ("DESACOPLADA", []) if desacoplada() else consertar()  # desacoplou agora: não mexe em mais nada
+                if desfecho != "DESACOPLADA" and (c := freio_banco()):  # casa desacoplada é só do cliente: não toca
+                    acoes = acoes + [f"freio do banco posto em {len(c)} computador(es) (0,25 a 1 CU)"]
             except Exception as e:  # noqa: BLE001 — sempre deixa um RESULTADO no registro
                 diario("ERRO", erro=f"{type(e).__name__}: {str(e)[:300]}")
                 desfecho, acoes, manuais = "ESPECIALISTA", [], locals().get("manuais", [])
