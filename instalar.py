@@ -268,6 +268,37 @@ def oauth_proprio(pid, servico):
     perguntar("   Aperte Enter quando tiver salvo: ", padrao="ok")
 
 
+def pulso_env(pid, nome):
+    """O que a Central precisa saber do PULSO (trabalho de fundo sem CPU sempre ligada). Função pura."""
+    return {"FORMA_PULSO": "agenda", "FORMA_PULSO_JOB": f"projects/{pid}/locations/{REG}/jobs/pulsus-{nome}",
+            "FORMA_PULSO_SA": f"pulsus-{nome}@{pid}.iam.gserviceaccount.com"}
+
+
+def ligar_pulso(pid, nome, url, servico, computa, imagem):
+    """O PULSO da Central: agenda do CLIENTE (a cada 15 min) → job pulsus → POST /tarefas/pulso pelo porteiro.
+    Sem relógio dentro da Central: ela é cobrada só enquanto atende e o banco dorme quando ninguém usa (medido no
+    ensaio: CPU sempre ligada ~US$ 62/mês + banco acordado 24 h). É do cliente: fica se ele sair. Rodar de novo só confere."""
+    sa = pulso_env(pid, nome)["FORMA_PULSO_SA"]
+    if g("iam", "service-accounts", "describe", sa, projeto=pid, checar=False).returncode:
+        g("iam", "service-accounts", "create", f"pulsus-{nome}", "--display-name=Pulso da Central (trabalho de fundo)", projeto=pid)
+    g("iam", "service-accounts", "add-iam-policy-binding", sa, f"--member=serviceAccount:{sa}",
+      "--role=roles/iam.serviceAccountTokenCreator", projeto=pid, tentativas=4)  # assina o próprio JWT do porteiro
+    porteiro_papel(pid, servico, f"serviceAccount:{sa}", "roles/iap.httpsResourceAccessor")
+    job = f"pulsus-{nome}"
+    g("run", "jobs", "deploy", job, f"--image={imagem}", f"--region={REG}", f"--service-account={sa}",
+      f"--set-env-vars=CENTRAL_URL={url}", "--max-retries=0", "--task-timeout=900", "--memory=512Mi", projeto=pid,
+      tentativas=3, pausa=20)
+    for membro in (f"serviceAccount:{sa}", f"serviceAccount:{computa}"):  # a agenda roda o job; a Central cutuca
+        g("run", "jobs", "add-iam-policy-binding", job, f"--region={REG}", f"--member={membro}", "--role=roles/run.invoker",
+          projeto=pid, tentativas=4)
+    uri = f"https://run.googleapis.com/v2/projects/{pid}/locations/{REG}/jobs/{job}:run"
+    acao = "update" if g("scheduler", "jobs", "describe", f"pulso-{nome}", f"--location={REG}", projeto=pid,
+                         checar=False).returncode == 0 else "create"
+    g("scheduler", "jobs", acao, "http", f"pulso-{nome}", f"--location={REG}", "--schedule=*/15 * * * *",
+      f"--uri={uri}", "--http-method=POST", f"--oauth-service-account-email={sa}",
+      "--oauth-token-scope=https://www.googleapis.com/auth/cloud-platform", projeto=pid, tentativas=3)
+
+
 def main():
     print("═" * 60 + "\n  IMPERIUM — Fundatio: a sua Domus (casa) em uns 10 minutos\n" + "═" * 60)
     nome = perguntar("Nome curto da empresa (só letras minúsculas e números, ex.: padaria): ",
@@ -372,7 +403,7 @@ def main():
     pol.unlink()
     repo = f"{REG}-docker.pkg.dev/{pid}/imperium"
     img = {}
-    for parte in ("boas_vindas", "medicus"):
+    for parte in ("boas_vindas", "medicus", "pulsus"):
         g("builds", "submit", str(AQUI / parte), f"--tag={repo}/{parte}:v1", f"--region={REG}", projeto=pid,
           tentativas=3, pausa=30)
         dig = g("artifacts", "docker", "images", "describe", f"{repo}/{parte}:v1", projeto=pid,
@@ -390,11 +421,11 @@ def main():
     # O MESMO modelo das Centrais da Forma: a Central de verdade chega depois só trocando a imagem (entrega assinada)
     env = {"FORMA_PORTEIRO": "iap", "FORMA_IAP_AUD": f"/projects/{num}/locations/{REG}/services/{servico}",
            "FORMA_ADMINS": dono, "FORMA_MEDICO": medico, "NEOTASS_WORKER": "on", "PUBLIC_APP_URL": url,
-           "CENTRAL": servico, "VERSAO": img["boas_vindas"].rsplit(":", 1)[1][:12]}
+           "CENTRAL": servico, "VERSAO": img["boas_vindas"].rsplit(":", 1)[1][:12], **pulso_env(pid, nome)}
     seg = {"DATABASE_URL": f"{nome}-db", "NEOTASS_CHAVE_SEGREDOS": "central-chave"}
     g("run", "deploy", servico, f"--image={img['boas_vindas']}", f"--region={REG}", "--no-allow-unauthenticated", "--iap",
       f"--service-account={computa}", "--min-instances=0", "--max-instances=2", "--memory=1Gi", "--cpu=1",
-      "--concurrency=40", "--timeout=60", "--set-env-vars=" + ",".join(f"{k}={v}" for k, v in env.items()),
+      "--concurrency=40", "--timeout=900", "--set-env-vars=" + ",".join(f"{k}={v}" for k, v in env.items()),
       "--set-secrets=" + ",".join(f"{k}={v}:latest" for k, v in seg.items()), projeto=pid, tentativas=3, pausa=20)
     g("run", "services", "update-traffic", servico, "--to-latest", f"--region={REG}", projeto=pid)
     g("run", "services", "add-iam-policy-binding", servico, f"--region={REG}", "--role=roles/run.invoker",
@@ -405,9 +436,10 @@ def main():
     # a fábrica da IMCORPTEC pode ENTREGAR imagem no seu repositório (não publica: só o Medicus, com digital)
     g("artifacts", "repositories", "add-iam-policy-binding", "imperium", f"--location={REG}",
       f"--member=serviceAccount:{IMC['fabrica']}", "--role=roles/artifactregistry.writer", projeto=pid, tentativas=4)
+    ligar_pulso(pid, nome, url, servico, computa, img["pulsus"])
     modelo = {"ingress": "INGRESS_TRAFFIC_ALL", "iapEnabled": True, "template": {
         "serviceAccount": computa, "scaling": {"minInstanceCount": 0, "maxInstanceCount": 2},
-        "maxInstanceRequestConcurrency": 40, "timeout": "60s",
+        "maxInstanceRequestConcurrency": 40, "timeout": "900s",  # 900 s: o pulso (fila + captação) cabe num pedido
         "containers": [{"image": img["boas_vindas"], "env": [{"name": k, "value": v} for k, v in env.items()] + [
             {"name": k, "valueSource": {"secretKeyRef": {"secret": v, "version": "latest"}}} for k, v in seg.items()],
             "resources": {"limits": {"cpu": "1", "memory": "1Gi"}}}]}}

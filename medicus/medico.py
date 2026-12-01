@@ -188,7 +188,7 @@ def impressao(c, ate):
 def marcar_verde():
     if TIPO == "forma":  # Central da FORMA: banco é o Atlas do cliente; a marca guarda hora boa e revisão boa
         mem_gravar(f"estado/{CLIENTE}.json", {"ultimo_verde": dt.datetime.now(dt.timezone.utc).isoformat(),
-                                              "revisao_boa": G.revisao_servindo(SERVICO)})
+                                              "revisao_boa": G.revisao_servindo(SERVICO), "ultimo_completo": time.time()})
         return
     with adm() as c:
         mx = c.execute("SELECT coalesce(max(id),0) FROM lancamentos").fetchone()[0]
@@ -231,11 +231,27 @@ def http_forma(caminho, metodo="GET", corpo=None, timeout=25):
             return e.code, {}
 
 
+def forma_completo_agora():
+    """Ronda leve na Central da Forma (01/12): /saude/pronto faz SELECT 1 e /saude/integracoes chama o Omie/Monday a
+    cada ronda (~4,6 min < os 5 min que o Neon espera para dormir) — o banco do cliente nunca dormia. A marca só é
+    gravada depois de um completo VERDE: integração vermelha continua sendo examinada a cada ronda."""
+    marca, _ = mem_ler(f"estado/{CLIENTE}.json")
+    try:
+        estados = [e.get("current_state") for e in np("/endpoints").get("endpoints", [])]
+    except Exception:  # noqa: BLE001 — sem saber se dorme: completo (falha fechada)
+        estados = []
+    return deve_examinar_completo(estados, (marca or {}).get("ultimo_completo"), time.time())
+
+
 def examinar_forma():
     if G.servico(SERVICO) is None:
         return {"servico", "container", "versao", "vigia"}
     if not any(tentar(lambda: http_forma("/saude/vivo")[0] == 200, 1) for _ in range(2)):
         return {"container", "versao", "vigia"}
+    if not forma_completo_agora():  # banco dormindo + último completo VERDE recente: não acorda o banco nem o Omie
+        LEVE["modo"] = "leve"
+        return set()
+    LEVE["modo"] = "completo"
     st, pronto = tentar(lambda: http_forma("/saude/pronto"), 2) or (0, {})
     if st != 200:
         return {"credencial", "vigia"} if pronto.get("motivo") == "credencial" else {"banco", "vigia"}
