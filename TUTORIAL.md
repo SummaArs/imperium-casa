@@ -9,6 +9,8 @@ Em uns **10 minutos** vamos montar, **na sua própria conta**, a sua **Domus**: 
 - Tudo fica no **seu nome** e é pago por você, direto ao Google e ao Neon.
 - A IMCORPTEC **não recebe nenhuma senha**. Ela só consegue **ver** se está tudo bem e **pedir** cuidados na sua casa, sempre com a digital de alguém da equipe dela.
 - A sua casa passa a ser **verificada a cada 5 minutos** pelo cuidado automático da IMCORPTEC, que conserta sozinho o que tem conserto.
+- **Sair é opcional e é direito seu.** Se um dia quiser seguir sem a IMCORPTEC, um único comando apaga da sua conta
+  tudo o que é dela e deixa só o que é seu (veja o fim deste guia).
 
 Clique em **Próximo** (Next) para começar.
 
@@ -92,3 +94,16 @@ use a tela **Pessoas** dentro do sistema (cada pessoa entra com a conta Google d
 o seu contrato).
 
 A IMCORPTEC vai colocar o seu sistema dentro dela e combinar com você o primeiro teste.
+
+### Se um dia quiser sair (opcional)
+
+Você **não precisa** fazer nada disto agora. Fica aqui para você saber que a porta de saída existe e é sua.
+
+- **Fica com você:** o sistema (a Central), o banco com **todos** os dados, as cópias de segurança, as suas chaves e
+  o registro de tudo o que foi feito na casa.
+- **Sai da sua conta:** tudo o que é da IMCORPTEC — o cuidado automático, as caixas de comunicação, as contas e as
+  imagens dele e qualquer acesso da IMCORPTEC.
+- Depois de sair, **ninguém mais vigia nem conserta** a casa: isso passa a ser com você.
+
+O passo a passo está no arquivo `SAIR.md` desta mesma pasta: é **um comando**, que mostra tudo antes, só apaga
+depois que você digitar `SAIR` e no fim confere, item por item, que não sobrou nada da IMCORPTEC.

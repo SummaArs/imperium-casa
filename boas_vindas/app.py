@@ -72,8 +72,9 @@ alguém com um clique, e vale na hora.</li>
 registrado, com recibo, dentro da sua própria conta.</li>
 <li><b>Levar os seus dados.</b> O banco é um PostgreSQL comum, na sua conta do Neon: você pode exportar os dados quando
 quiser, sem pedir a ninguém.</li>
-<li><b>Sair quando quiser.</b> Se um dia encerrar o serviço com a IMCORPTEC, a casa e os dados continuam seus. Você também
-pode retirar o acesso da IMCORPTEC na sua conta Google a qualquer momento.</li>
+<li><b>Sair quando quiser (é opcional).</b> Se um dia encerrar o serviço com a IMCORPTEC, um único comando apaga da sua
+conta tudo o que é dela — o cuidado automático e qualquer acesso nosso — e confere que não sobrou nada. Ficam com você o
+sistema, o banco com todos os dados, as cópias de segurança e o registro de tudo o que foi feito.</li>
 </ol>
 <p class="suave" style="font-size:14px">Os detalhes comerciais (prazo, valores, suporte) estão no seu contrato.</p></section>
 
@@ -146,6 +147,9 @@ existe senha da sua casa guardada com a gente.</li>
 <section id="duvidas"><h2>8. Dúvidas comuns</h2>
 <details><summary>E se a IMCORPTEC deixar de existir?</summary><p>A casa continua funcionando: ela é sua e roda na sua conta.
 Os seus dados nunca ficaram com a gente.</p></details>
+<details><summary>Como faço para sair da IMCORPTEC?</summary><p>É opcional e é direito seu. O passo a passo está no arquivo
+<code>SAIR.md</code> da pasta da instalação: um comando apaga da sua conta tudo o que é da IMCORPTEC e deixa só o que é seu.
+Depois disso ninguém mais vigia nem conserta a casa — passa a ser com a sua empresa.</p></details>
 <details><summary>Quanto custa a casa?</summary><p>O Google e o Neon cobram direto de você pelo uso — normalmente poucos dólares
 por mês. O serviço da IMCORPTEC é cobrado à parte, conforme o contrato.</p></details>
 <details><summary>A IMCORPTEC consegue ver os meus dados?</summary><p>Não. Ela vê se a casa está saudável, não o conteúdo. Dentro do

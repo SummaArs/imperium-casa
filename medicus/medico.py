@@ -535,17 +535,47 @@ def comando_multi(cmd_b64, assinaturas_b64):
     return "RESOLVIDO", [motivo]
 
 
+DESACOPLADA = "estado/desacoplada.json"
+
+
 def desacoplar():
-    """O cliente sai da tutela da IMCORPTEC (3 digitais conferidas). Todo aparelho da IMCORPTEC é revogado AQUI DENTRO:
-    nenhum pedido nosso vale mais nesta casa. O cuidado continua cuidando da casa para o cliente."""
+    """O cliente sai da tutela da IMCORPTEC (3 digitais conferidas). Ordem que falha FECHADO:
+    1) todo aparelho da IMCORPTEC é revogado AQUI DENTRO (nenhum pedido nosso vale mais);
+    2) a marca 'desacoplada': a partir da próxima ronda o médico NÃO FAZ MAIS NADA nesta casa;
+    3) tira os nossos rastros de dentro do banco. O dono apaga o resto (o próprio médico) com o sair.py."""
     cfg = json.loads(G.segredo("imperium-chaves"))
     cfg["revogadas"] = sorted(set(cfg.get("revogadas", [])) | set(cfg["chaves"]))
     cfg["desacoplada"] = int(time.time())
     G.segredo_novo("imperium-chaves", json.dumps(cfg))
-    G.criar_se_novo(BUCKET, "estado/desacoplada.json", json.dumps({"em": cfg["desacoplada"]}).encode())
+    G.criar_se_novo(BUCKET, DESACOPLADA, json.dumps({"em": cfg["desacoplada"]}).encode())
     diario("DESACOPLADA", aparelhos_revogados=len(cfg["revogadas"]))
-    return (f"casa desacoplada: {len(cfg['revogadas'])} aparelho(s) da IMCORPTEC revogado(s); o cuidado continua para o "
-            "cliente. O dono tira os acessos restantes da IMCORPTEC pelo roteiro SAIR.md da casa.")
+    limpos = limpar_rastros()
+    return (f"casa desacoplada: {len(cfg['revogadas'])} aparelho(s) da IMCORPTEC revogado(s), o cuidado parou, "
+            f"{limpos}. O dono apaga o resto da IMCORPTEC com o sair.py da casa.")
+
+
+def limpar_rastros():
+    """O que é NOSSO dentro do banco do cliente: o login 'vigia' do médico e a IMCORPTEC em Pessoas. Os dados do
+    cliente não são tocados. Falhar aqui não desfaz a revogação (já gravada): fica no diário e o sair.py repete."""
+    try:
+        with adm() as c:
+            n = 0
+            if c.execute("SELECT to_regclass('usuarios')").fetchone()[0]:
+                n += c.execute("DELETE FROM usuarios WHERE login = 'vigia'").rowcount
+            if c.execute("SELECT to_regclass('c_forma_pessoas')").fetchone()[0]:
+                n += c.execute("DELETE FROM c_forma_pessoas WHERE lower(_id) LIKE '%@imcorptec.com.br'").rowcount
+        diario("RASTROS_LIMPOS", linhas=n)
+        return f"{n} acesso(s) da IMCORPTEC tirado(s) do banco"
+    except Exception as e:  # noqa: BLE001
+        diario("RASTROS_FALHOU", erro=f"{type(e).__name__}: {str(e)[:200]}")
+        return "rastros no banco ficam para o sair.py"
+
+
+def desacoplada():
+    try:
+        return G.ler(BUCKET, DESACOPLADA)[0] is not None
+    except Exception:  # noqa: BLE001 — ler falhou: segue a ronda normal (os aparelhos já estão revogados no cofre)
+        return False
 
 
 def recibo(cmd, resultado, motivo):
@@ -847,12 +877,18 @@ if __name__ == "__main__":
             ok = False
         G.criar_se_novo(BUCKET, f"cuidado/autoteste-{sys.argv[2][:32]}.json", json.dumps({"ok": ok, "t": time.time()}).encode())
         sys.exit(0 if ok else 1)
+    if sys.argv[1:] == ["sair"]:  # só o dono passa argumento: o sair.py pede a última limpeza antes de apagar o médico
+        print("SAIR " + limpar_rastros(), flush=True)
+        sys.exit(0)
     if sys.argv[1:] == ["preparar"]:
         preparar()
         desfecho, acoes, manuais = "PREPARADO", [], []
     elif sys.argv[1:] == ["marcar"]:  # só a instalação (dono da conta) consegue passar argumento
         marcar_verde()
         desfecho, acoes, manuais = "MARCADO", [], []
+    elif desacoplada():  # a casa saiu da tutela: o médico da IMCORPTEC não faz mais nada aqui
+        diario("DESACOPLADA_PARADO")
+        desfecho, acoes, manuais = "DESACOPLADA", [], []
     else:
         tok = pegar_trava()
         if tok is None:
@@ -861,7 +897,7 @@ if __name__ == "__main__":
         else:
             try:
                 manuais = processar_caixa()
-                desfecho, acoes = consertar()
+                desfecho, acoes = ("DESACOPLADA", []) if desacoplada() else consertar()  # desacoplou agora: não mexe em mais nada
             except Exception as e:  # noqa: BLE001 — sempre deixa um RESULTADO no registro
                 diario("ERRO", erro=f"{type(e).__name__}: {str(e)[:300]}")
                 desfecho, acoes, manuais = "ESPECIALISTA", [], locals().get("manuais", [])
