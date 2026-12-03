@@ -404,8 +404,28 @@ def alarme_orcamento(pid, nome, reais=ORCAMENTO_REAIS):
     return valor, moeda
 
 
+def com_login():
+    """Conta ativa no gcloud, ANTES de perguntar ou criar qualquer coisa. Cloud Shell em aba nova (ou parado) abre sem
+    login e o gcloud recusa tudo — ensaio2, 03/12: parou no passo 1 com a mensagem crua do Google. Sem login: faz o
+    login aqui mesmo (link + código) e segue. Devolve a conta, que aparece na tela (conta errada = Ctrl+C)."""
+    def conta():
+        c = g("config", "get", "account", checar=False).stdout.strip()
+        return c if c and g("auth", "print-access-token", checar=False).returncode == 0 else ""
+    c = conta()
+    if not c:
+        print("\n   O Cloud Shell está SEM login no Google agora (acontece com aba nova ou parada).\n"
+              "   Vai aparecer um link: abra, entre com o Google da EMPRESA, copie o código e cole aqui embaixo.\n")
+        subprocess.run(["gcloud", "auth", "login", "--no-launch-browser"])  # interativo: o cliente vê e responde
+        c = conta()
+    if not c:
+        falha("o login no Google não terminou", "rode de novo (python3 instalar.py) e conclua o login pelo link")
+    print(f"   entrando como {c}  (se não for o Google da empresa, aperte Ctrl+C)")
+    return c
+
+
 def main():
     print("═" * 60 + "\n  IMPERIUM — Fundatio: a sua Domus (casa) em uns 10 minutos\n" + "═" * 60)
+    com_login()
     nome = perguntar("Nome curto da empresa (só letras minúsculas e números, ex.: padaria): ",
                      valida=lambda v: re.fullmatch(r"[a-z][a-z0-9]{2,14}", v) is not None)
     est = json.loads(estado_arq(nome).read_text()) if estado_arq(nome).exists() else {"nome": nome}
