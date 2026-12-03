@@ -184,6 +184,20 @@ def listar(bucket, prefixo, limite=20):
     return [(o["name"], int(o["size"])) for o in req("GET", f"{GCS}/storage/v1/b/{bucket}/o?{q}").get("items", [])]
 
 
+def listar_tudo(bucket, prefixo, teto=20000):
+    """TODOS os objetos do prefixo (página por página). Passou do teto = erro alto: lista cortada em silêncio já fez
+    a cabine ignorar coisas (02/12: as 300 entregas MAIS VELHAS no lugar das novas)."""
+    saida, pagina = [], None
+    while True:
+        q = {"prefix": prefixo, "maxResults": 1000, **({"pageToken": pagina} if pagina else {})}
+        r = req("GET", f"{GCS}/storage/v1/b/{bucket}/o?{urllib.parse.urlencode(q)}")
+        saida += [(o["name"], int(o["size"])) for o in r.get("items", [])]
+        assert len(saida) <= teto, f"{prefixo}: mais de {teto} objetos (aumente o teto de propósito, nunca corte calado)"
+        pagina = r.get("nextPageToken")
+        if not pagina:
+            return saida
+
+
 def apagar(bucket, obj):
     try:
         req("DELETE", f"{GCS}/storage/v1/b/{bucket}/o/{urllib.parse.quote(obj, safe='')}")

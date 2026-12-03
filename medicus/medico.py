@@ -889,6 +889,26 @@ def soltar_trava(tok):
 MURAL = os.environ.get("MURAL", "")
 
 
+URL_CENTRAL = __import__("re").compile(r"^https://[a-z0-9-]+(\.[a-z0-9-]+)*\.run\.app$")
+
+
+def publicar_endereco(servico=None, ler=None, criar=None, gravar=None):
+    """O ENDEREÇO da Central no mural (02/12/2026). O mensageiro (conversas com a equipe) e a ronda de segurança da
+    IMCORPTEC leem daqui, e só o médico escreve — antes ninguém escrevia, e os dois ficavam sem a Central. Só grava se
+    mudou (não acorda nada à toa) e só endereço https://….run.app (nunca o que vier de fora)."""
+    servico, ler = servico or G.servico, ler or G.ler
+    criar, gravar = criar or G.criar_se_novo, gravar or G.gravar_se
+    url = str((servico(SERVICO) or {}).get("uri", "")).rstrip("/")
+    if not URL_CENTRAL.match(url):
+        return False
+    atual, ger = ler(MURAL, "endereco.json")
+    if atual and json.loads(atual).get("central") == url:
+        return False
+    dados = json.dumps({"central": url, "quando": int(time.time())}).encode()
+    assert (gravar(MURAL, "endereco.json", dados, ger) if ger else criar(MURAL, "endereco.json", dados)), "endereço mudou durante a gravação"
+    return True
+
+
 def publicar_veredito(desfecho, vermelhos, acoes):
     import veredito as VER
     est, _ = mem_ler(f"veredito/{CLIENTE}.json")
@@ -967,6 +987,11 @@ if __name__ == "__main__":
             except Exception as e:  # noqa: BLE001 — sempre deixa um RESULTADO no registro
                 diario("ERRO", erro=f"{type(e).__name__}: {str(e)[:300]}")
                 desfecho, acoes, manuais = "ESPECIALISTA", [], locals().get("manuais", [])
+            try:  # o endereço nunca derruba a ronda: falhou, tenta na próxima
+                if desfecho != "DESACOPLADA" and publicar_endereco():
+                    diario("ENDERECO_PUBLICADO")
+            except Exception as e:  # noqa: BLE001
+                diario("ENDERECO_FALHOU", erro=f"{type(e).__name__}: {str(e)[:200]}")
             try:
                 vermelhos = [] if desfecho == "RESOLVIDO" else sorted(ULTIMOS_VERMELHOS)
                 publicar_veredito(desfecho, vermelhos, acoes + [a for m in manuais for a in m[1]])

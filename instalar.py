@@ -116,7 +116,7 @@ def papel_projeto(pid, membro, papel):
 
 def balde(pid, nome):
     if g("storage", "buckets", "describe", f"gs://{nome}", projeto=pid, checar=False).returncode:
-        g("storage", "buckets", "create", f"gs://{nome}", f"--location={REG}", "--uniform-bucket-level-access",
+        g("storage", "buckets", "create", f"gs://{nome}", f"--location={REG}", "--uniform-bucket-level-access", "--public-access-prevention",
           projeto=pid, tentativas=3)
 
 
@@ -204,15 +204,24 @@ def regra_dominio(lp, fora, imc):
     return None if imc in atuais else {"allowedValues": sorted(set(atuais) | {imc})}
 
 
+def depois_da_recusa(lp, fora, imc):
+    """Função pura (prova_casa.py). O Google recusou abrir a exceção: só quem administra a ORGANIZAÇÃO pode (dono do
+    projeto não basta — ensaio de 03/12). Devolve "sem_fora" quando, sem e-mails de fora, nada precisaria mudar (dá para
+    seguir agora e abrir depois); senão "admin" (a IMCORPTEC nem entra: só o administrador resolve)."""
+    return "sem_fora" if fora == "s" and regra_dominio(lp, "n", imc) is None else "admin"
+
+
 def abrir_para_imcorptec(pid, fora):
     """Roda ANTES de qualquer permissão à IMCORPTEC (fábrica, cabine, e-mail): numa empresa com a regra de domínio,
-    sem isto a instalação pararia no meio (a regra barra também as contas de serviço de fora)."""
+    sem isto a instalação pararia no meio (a regra barra também as contas de serviço de fora).
+    Devolve a resposta de "e-mails de fora" que VALEU (o cliente pode desistir dela aqui e abrir depois)."""
     pol = g("resource-manager", "org-policies", "describe", "iam.allowedPolicyMemberDomains", "--effective",
             projeto=pid, js=True, checar=False)
-    nova = regra_dominio((pol or {}).get("listPolicy", {}) if isinstance(pol, dict) else {}, fora, IMC["cliente_google"])
+    lp = (pol or {}).get("listPolicy", {}) if isinstance(pol, dict) else {}
+    nova = regra_dominio(lp, fora, IMC["cliente_google"])
     if nova is None:
         print("   regra de domínio: nada a mudar")
-        return
+        return fora
     corpo = ("  allValues: ALLOW\n" if "allValues" in nova
              else "  allowedValues:\n" + "".join(f"  - {v}\n" for v in nova["allowedValues"]))
     texto = "constraint: constraints/iam.allowedPolicyMemberDomains\nlistPolicy:\n" + corpo
@@ -224,11 +233,27 @@ def abrir_para_imcorptec(pid, fora):
         arq.unlink()
     if r.returncode == 0:
         print("   regra de domínio: exceção aberta SÓ neste projeto (o resto da sua empresa continua como está)")
-        return
+        return fora
+    motivo = (r.stderr.strip().splitlines() or ["(o Google não disse o motivo)"])[-1][:300]
+    print(f"   o Google não deixou abrir a exceção: {motivo}")
+    if depois_da_recusa(lp, fora, IMC["cliente_google"]) == "sem_fora":
+        print("   Para a equipe da sua empresa NÃO precisa de exceção; só e-mails de FORA precisam do administrador.")
+        if perguntar("   Seguir agora só com e-mails da sua empresa? (abre para os de fora depois, rodando de novo) [s/n]: ",
+                     valida=lambda v: v.lower() in ("s", "n")).lower() == "s":
+            print("   regra de domínio: nada a mudar (só e-mails da sua empresa, por enquanto)")
+            return "n"
+    anc = g("projects", "get-ancestors", pid, js=True, checar=False)
+    org = next((a["id"] for a in (anc if isinstance(anc, list) else []) if a.get("type") == "organization"), "ID_DA_ORGANIZACAO")
     linha = texto.replace("\n", "\\n")
-    falha("a regra de domínio da sua empresa não deixa a IMCORPTEC cuidar desta casa, e esta conta não pode abrir exceção",
-          "peça ao administrador do Google da empresa para rodar UMA vez no Cloud Shell e depois rode de novo o instalador:\n"
-          f"   printf '{linha}' > d.yaml && gcloud resource-manager org-policies set-policy d.yaml --project={pid}")
+    falha("só o administrador do Google da sua empresa pode liberar esta casa (o seu login não administra a organização)",
+          f"o Google respondeu: {motivo}\n"
+          "   Quem resolve: o super-administrador do Google Workspace da empresa (quem entra em admin.google.com).\n"
+          "   Ele abre o Cloud Shell (shell.cloud.google.com) com a conta DELE e roda estas 2 linhas, uma vez:\n"
+          f"   gcloud organizations add-iam-policy-binding {org} --member=user:$(gcloud config get account) "
+          "--role=roles/orgpolicy.policyAdmin\n"
+          f"   printf '{linha}' > d.yaml && gcloud resource-manager org-policies set-policy d.yaml --project={pid}\n"
+          "   (a 1ª dá a ele o direito de mexer na regra — nem o super-administrador vem com ele; "
+          "a 2ª abre a exceção SÓ neste projeto)")
 
 
 def oauth_proprio(pid, servico):
@@ -367,7 +392,8 @@ def main():
       "iap.googleapis.com", "billingbudgets.googleapis.com", projeto=pid, tentativas=3)
     num = g("projects", "describe", pid, js=True)["projectNumber"]
     identidade_porteiro(num)
-    abrir_para_imcorptec(pid, fora)
+    fora = est["fora"] = abrir_para_imcorptec(pid, fora)
+    guardar(nome, est)
     computa = f"{num}-compute@developer.gserviceaccount.com"
     print("   ok")
 
