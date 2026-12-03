@@ -12,6 +12,10 @@ Em uns **10 minutos** vamos montar, **na sua própria conta**, a sua **Domus**: 
 - **Sair é opcional e é direito seu.** Se um dia quiser seguir sem a IMCORPTEC, um único comando apaga da sua conta
   tudo o que é dela e deixa só o que é seu (veja o fim deste guia).
 
+**Quem deve fazer:** de preferência quem **administra o Google da empresa** (quem entra em
+[admin.google.com](https://admin.google.com)). Se não for você, tudo bem: pode ser que, em um ponto, o instalador
+peça para essa pessoa rodar duas linhas — ele mostra quais.
+
 Clique em **Próximo** (Next) para começar.
 
 ## Passo 1 — Faturamento do Google
@@ -35,7 +39,8 @@ Clique em **Próximo**.
 
 ## Passo 3 — Instalar
 
-Clique no botão de copiar ao lado do comando abaixo, cole no terminal (a tela preta embaixo) e aperte **Enter**:
+Clique no botão de copiar ao lado do comando abaixo, cole no terminal (a tela preta embaixo) e aperte **Enter**.
+Só **depois** dele as perguntas aparecem — não digite o nome da empresa antes:
 
 ```sh
 python3 instalar.py
@@ -45,14 +50,23 @@ Ele vai perguntar 5 coisas:
 
 1. **Nome curto da empresa** — só letras minúsculas, ex.: `padaria`.
 2. **Vai entrar alguém com e-mail de fora da sua empresa?** (Gmail, outra empresa ou a IMCORPTEC) —
-   `s` ou `n`. Se responder `s`, siga o **Passo 4** quando ele pedir.
+   `s` ou `n`. **Na dúvida, responda `n`**: a sua equipe entra do mesmo jeito, e os de fora você libera depois,
+   rodando o instalador de novo. Se responder `s`, siga o **Passo 4** quando ele pedir.
 3. **A chave do Neon** — cole e aperte Enter. Ela **não aparece** na tela; é assim mesmo.
 4. **Autorizar os aparelhos da IMCORPTEC** — digite `s`.
 5. **E-mail da IMCORPTEC** — o que veio na mensagem que você recebeu.
 
 Se o Google pedir para **Autorizar** o Cloud Shell, clique em **Autorizar**.
 
-Depois é só esperar. Se aparecer **✋ PAROU**, rode o mesmo comando de novo: ele continua de onde parou.
+Depois é só esperar. Se aparecer **✋ PAROU**, leia a linha dele (diz o que fazer) e rode o mesmo comando de
+novo: ele **continua de onde parou**, sem refazer nada.
+
+**Fechou a aba ou o Cloud Shell desconectou?** Abra de novo
+[shell.cloud.google.com](https://shell.cloud.google.com/?show=terminal) e cole:
+
+```sh
+cd ~/imperium-casa && python3 instalar.py
+```
 
 ## Passo 4 — Login para e-mails de fora (só se respondeu `s`)
 
@@ -71,9 +85,19 @@ links certos (já com o seu projeto); aqui está o mesmo caminho com calma:
    em **URIs de redirecionamento autorizados** → **Adicionar URI**, cole esse endereço e clique em **Salvar**.
    Volte ao terminal e aperte Enter.
 
-Se a sua empresa usa Google Workspace com a regra "só e-mails do nosso domínio", o instalador tenta abrir
-uma exceção **só para esta casa**. Se você não tiver permissão para isso, ele mostra um comando para o
-administrador do Google da empresa rodar uma vez — a casa fica pronta mesmo assim.
+### Se aparecer a regra "só e-mails do nosso domínio"
+
+Muitas empresas com Google Workspace (as criadas a partir de maio de 2024) vêm com essa regra ligada. O instalador
+abre uma exceção **só para esta casa** — o resto da empresa continua como está. Ele mostra opções numeradas;
+**Enter escolhe a recomendada**:
+
+- **Você administra o Google da empresa:** escolha **1 — Liberar agora**. Ele faz tudo sozinho (leva até 2 min).
+- **Você não administra, e só os e-mails de fora travaram:** escolha **1 — Seguir só com a sua equipe**.
+  A casa fica pronta; os de fora você libera depois.
+- **Parou com "só o administrador do Google da sua empresa pode liberar":** copie as **2 linhas** que ele mostrou
+  e mande para quem administra o Google da empresa. Ele abre
+  [shell.cloud.google.com](https://shell.cloud.google.com/?show=terminal) com a conta **dele**, cola as 2 linhas
+  (uma vez só) e avisa você. Aí rode `python3 instalar.py` de novo.
 
 ## Passo 5 — Enviar a Tessera (o código de entrega)
 

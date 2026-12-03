@@ -204,11 +204,48 @@ def regra_dominio(lp, fora, imc):
     return None if imc in atuais else {"allowedValues": sorted(set(atuais) | {imc})}
 
 
+def motivo_curto(stderr):
+    """Função pura. O motivo do Google em palavras simples: a linha crua do gcloud cortava no meio do e-mail (ensaio2)."""
+    m = (stderr.strip().splitlines() or ["o Google não disse o motivo"])[-1]
+    m = re.sub(r"^ERROR: \([^)]*\)\s*", "", m).split(" This command is authenticated")[0]
+    if "does not have permission" in m or "PERMISSION_DENIED" in m:
+        return "o seu login não tem permissão de administrador da organização"
+    return m[:200]
+
+
 def depois_da_recusa(lp, fora, imc):
     """Função pura (prova_casa.py). O Google recusou abrir a exceção: só quem administra a ORGANIZAÇÃO pode (dono do
     projeto não basta — ensaio de 03/12). Devolve "sem_fora" quando, sem e-mails de fora, nada precisaria mudar (dá para
     seguir agora e abrir depois); senão "admin" (a IMCORPTEC nem entra: só o administrador resolve)."""
     return "sem_fora" if fora == "s" and regra_dominio(lp, "n", imc) is None else "admin"
+
+
+def org_do_projeto(pid):
+    anc = g("projects", "get-ancestors", pid, js=True, checar=False)
+    return next((a["id"] for a in (anc if isinstance(anc, list) else []) if a.get("type") == "organization"), "")
+
+
+def pode_dar_papel(org):
+    """Quem instala ADMINISTRA a organização? (pode dar papéis nela). Só pergunta ao Google; não muda nada."""
+    try:
+        tok = g("auth", "print-access-token").stdout.strip()
+        rq = urllib.request.Request(f"https://cloudresourcemanager.googleapis.com/v1/organizations/{org}:testIamPermissions",
+                                    data=json.dumps({"permissions": ["resourcemanager.organizations.setIamPolicy"]}).encode(),
+                                    method="POST", headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"})
+        with urllib.request.urlopen(rq, timeout=30) as r:
+            return "resourcemanager.organizations.setIamPolicy" in json.loads(r.read() or b"{}").get("permissions", [])
+    except Exception:  # noqa: BLE001 — sem resposta = trata como quem não administra (o caminho seguro)
+        return False
+
+
+def aplicar_regra(pid, texto, tentativas=1):
+    arq = pathlib.Path.home() / ".imperium-dominio.yaml"
+    arq.write_text(texto)
+    try:
+        return g("resource-manager", "org-policies", "set-policy", str(arq), projeto=pid, checar=False,
+                 tentativas=tentativas, pausa=20)
+    finally:
+        arq.unlink()
 
 
 def abrir_para_imcorptec(pid, fora):
@@ -225,25 +262,40 @@ def abrir_para_imcorptec(pid, fora):
     corpo = ("  allValues: ALLOW\n" if "allValues" in nova
              else "  allowedValues:\n" + "".join(f"  - {v}\n" for v in nova["allowedValues"]))
     texto = "constraint: constraints/iam.allowedPolicyMemberDomains\nlistPolicy:\n" + corpo
-    arq = pathlib.Path.home() / ".imperium-dominio.yaml"
-    arq.write_text(texto)
-    try:
-        r = g("resource-manager", "org-policies", "set-policy", str(arq), projeto=pid, checar=False)
-    finally:
-        arq.unlink()
+    r = aplicar_regra(pid, texto)
     if r.returncode == 0:
         print("   regra de domínio: exceção aberta SÓ neste projeto (o resto da sua empresa continua como está)")
         return fora
-    motivo = (r.stderr.strip().splitlines() or ["(o Google não disse o motivo)"])[-1][:300]
-    print(f"   o Google não deixou abrir a exceção: {motivo}")
+    motivo = motivo_curto(r.stderr)
+    org = org_do_projeto(pid)
+    if org and pode_dar_papel(org):
+        # quem instala é o administrador: nem ele vem com o direito de mexer na regra, mas pode dá-lo a si mesmo.
+        # Antes, o instalador parava e mandava ELE rodar 2 comandos que dava para rodar aqui (ensaio2, 03/12).
+        print("""
+   A regra "só e-mails do nosso domínio" barra esta casa, e você ADMINISTRA a organização do Google.
+     1. Liberar agora   ← recomendado: dá a você o papel "Administrador de políticas da organização"
+                          e abre a exceção SÓ neste projeto (o resto da empresa continua como está)
+     2. Parar aqui""")
+        if perguntar("   Escolha 1 ou 2 (Enter = 1): ", padrao="1", valida=lambda v: v in ("1", "2")) == "1":
+            conta = g("config", "get", "account").stdout.strip()
+            g("organizations", "add-iam-policy-binding", org, f"--member=user:{conta}",
+              "--role=roles/orgpolicy.policyAdmin", "--condition=None", tentativas=3)
+            r = aplicar_regra(pid, texto, tentativas=6)  # papel novo leva até ~2 min para valer
+            if r.returncode == 0:
+                print("   regra de domínio: exceção aberta SÓ neste projeto")
+                return fora
+            motivo = motivo_curto(r.stderr)
     if depois_da_recusa(lp, fora, IMC["cliente_google"]) == "sem_fora":
-        print("   Para a equipe da sua empresa NÃO precisa de exceção; só e-mails de FORA precisam do administrador.")
-        if perguntar("   Seguir agora só com e-mails da sua empresa? (abre para os de fora depois, rodando de novo) [s/n]: ",
-                     valida=lambda v: v.lower() in ("s", "n")).lower() == "s":
+        # escolha numerada, recomendada no Enter: "seguir? [s/n]" foi lido ao contrário no ensaio2 (03/12)
+        print(f"""
+   Liberar e-mails de FORA (Gmail, outras empresas) nesta casa precisa do administrador do Google da empresa
+   ({motivo}). Para a SUA equipe não precisa de nada.
+     1. Seguir agora só com a sua equipe   ← recomendado: os de fora você libera depois, rodando de novo
+     2. Parar aqui e chamar o administrador""")
+        if perguntar("   Escolha 1 ou 2 (Enter = 1): ", padrao="1", valida=lambda v: v in ("1", "2")) == "1":
             print("   regra de domínio: nada a mudar (só e-mails da sua empresa, por enquanto)")
             return "n"
-    anc = g("projects", "get-ancestors", pid, js=True, checar=False)
-    org = next((a["id"] for a in (anc if isinstance(anc, list) else []) if a.get("type") == "organization"), "ID_DA_ORGANIZACAO")
+    org = org or "ID_DA_ORGANIZACAO"
     linha = texto.replace("\n", "\\n")
     falha("só o administrador do Google da sua empresa pode liberar esta casa (o seu login não administra a organização)",
           f"o Google respondeu: {motivo}\n"
