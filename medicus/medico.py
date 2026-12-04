@@ -1074,9 +1074,10 @@ def papel_ronda(desfecho, agora=None):
             if not (meio or desfecho == "RESOLVIDO"):
                 return []
             r = papel_minimo(c, app, conectar_app, apagar_papel_api)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001 — a ronda segue; antes ficava SÓ no diário (ninguém via): agora vai à cabine
         diario("PAPEL_FALHOU", erro=f"{type(e).__name__}: {str(e)[:300]}")
-        return []
+        return [f"papel do app NÃO reduzido ({type(e).__name__}): a casa segue como estava e tenta de novo; se repetir, "
+                "chame o especialista"]
     if not r:
         return []
     diario("PAPEL_MINIMO", como=r)
@@ -1167,6 +1168,18 @@ REMEDIOS = {"VOLTAR_FOTO": voltar_foto, "TROCAR_SENHA": trocar_senha, "RECONSTRU
 ULTIMOS_VERMELHOS = set()  # nomes de exames (sem dado) para o veredito
 
 
+def esperar_especialista(d, v, acoes):
+    """ERRO REAL achado na revisão (03/12): chamar o especialista não deixava nada gravado. A ronda leve seguinte (banco
+    parado) não via o vermelho e dizia RESOLVIDO — verde falso — e, passadas 3 h do último verde, todo exame era completo
+    e repetia o remédio a cada 5 min (TROCAR_SENHA: senha nova e foto do banco a cada 5 min; banco acordado 24 h/dia).
+    Agora o quadro fica pendente: a ronda leve repete o diagnóstico sem tocar o banco; o mesmo remédio só de novo de hora
+    em hora (ou já, com "Verificar agora" / comando manual). Provado no mês simulado (prova_pendente.py)."""
+    if LEVE["modo"] == "completo":
+        mem_gravar(PENDENTE_OBJ, {"quando": time.time(), "pendente": {"vermelhos": sorted(v), "avisos": [], "especialista": d,
+                                                                      "em": time.time()}})
+    return "ESPECIALISTA", acoes
+
+
 def consertar(max_passos=8):
     acoes = []
     anterior = None
@@ -1180,11 +1193,14 @@ def consertar(max_passos=8):
         ULTIMOS_VERMELHOS.clear()
         ULTIMOS_VERMELHOS.update(v)
         diario("EXAME", vermelhos=sorted(v), decisao=d)
+        if (PENDENTE.get("especialista") and sorted(v) == PENDENTE["vermelhos"] and d not in politica.TERMINAIS
+                and not FORCAR["completo"] and time.time() - PENDENTE.get("em", 0) < PENDENTE_A_CADA):
+            return "ESPECIALISTA", acoes  # o MESMO quadro que já chamou gente: não repete o remédio (de hora em hora, no máximo)
         # O modelo provado supõe que todo remédio cura algo; na vida real nem sempre (ex.: o porteiro ainda não
         # deixou o Medicus entrar). Mesmo remédio e NADA mudou = não insistir: chama gente com o diagnóstico.
         if d not in politica.TERMINAIS and d != "RESOLVIDO" and anterior == (d, frozenset(v)):
             diario("REMEDIO_SEM_EFEITO", remedio=d, vermelhos=sorted(v))
-            return "ESPECIALISTA", acoes + [f"{d} não mudou nada: especialista chamado com o diagnóstico"]
+            return esperar_especialista(d, v, acoes + [f"{d} não mudou nada: especialista chamado com o diagnóstico"])
         anterior = (d, frozenset(v))
         if d == "RESOLVIDO":
             if LEVE["modo"] == "completo":  # na ronda leve não se toca no banco (nem para marcar verde)
@@ -1201,12 +1217,12 @@ def consertar(max_passos=8):
             return d, acoes + avisos
         try:
             if REMEDIOS[d](acoes) == "ESPECIALISTA":
-                return "ESPECIALISTA", acoes
+                return esperar_especialista(d, v, acoes)
         except Exception as e:  # noqa: BLE001 — remédio que falha não pode derrubar o médico: registra e para
             diario("REMEDIO_FALHOU", remedio=d, erro=f"{type(e).__name__}: {str(e)[:300]}")
-            return "ESPECIALISTA", acoes
+            return esperar_especialista(d, v, acoes)
     diario("LOOP")
-    return "ESPECIALISTA", acoes
+    return esperar_especialista(d, v, acoes)
 
 
 # ───────── comando manual (passkey) ─────────
