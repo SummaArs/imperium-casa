@@ -503,7 +503,90 @@ def pulso_env(pid, nome):
             "FORMA_PULSO_SA": f"pulsus-{nome}@{pid}.iam.gserviceaccount.com"}
 
 
-def ligar_pulso(pid, nome, url, servico, computa, imagem):
+def tirar(*a, projeto=None):
+    """Tira um acesso. Já não ter = ok (rodar de novo); qualquer outro erro para tudo (falhar fechado)."""
+    r = g(*a, projeto=projeto, checar=False)
+    if r.returncode and "not found" not in r.stderr.lower():
+        falha(f"não consegui tirar um acesso: gcloud {' '.join(a[:3])}", r.stderr.strip()[-400:])
+
+
+def conta_da_central(pid, nome, segredos):
+    """A Central (a parte que a internet alcança e que mexe com o dinheiro) roda com uma conta SÓ DELA: lê os segredos
+    dela e NADA no projeto (o porteiro e o pulso ela ganha em cada recurso). Antes rodava com a conta padrão do Google,
+    a mesma que constrói os programas — e essa pode apagar qualquer arquivo do projeto, inclusive as cópias da Arca:
+    quem invadisse a Central apagaria as cópias antes de sequestrar os dados (achado 04/12)."""
+    sa = f"central-{nome}@{pid}.iam.gserviceaccount.com"
+    if g("iam", "service-accounts", "describe", sa, projeto=pid, checar=False).returncode:
+        g("iam", "service-accounts", "create", f"central-{nome}", "--display-name=Central (só o necessário)", projeto=pid)
+    for s_ in segredos:
+        papel_cofre(pid, s_, f"serviceAccount:{sa}", "roles/secretmanager.secretAccessor")
+    return sa
+
+
+def fechar_depois_de_construir(pid, computa):
+    """Depois de construir: (1) a conta padrão perde o papel de construir — serviço que um dia nascer sem conta própria
+    nasce sem poder; (2) TODO balde do projeto fica com a trava de acesso público, inclusive os que o Cloud Build cria
+    sozinho no meio da instalação (achado 04/12: os da ensaio2 ficaram sem a trava)."""
+    tirar("projects", "remove-iam-policy-binding", pid, f"--member=serviceAccount:{computa}",
+          "--role=roles/cloudbuild.builds.builder", "--condition=None")
+    for b in g("storage", "buckets", "list", "--format=value(name)", projeto=pid).stdout.split():
+        g("storage", "buckets", "update", f"gs://{b}", "--public-access-prevention", projeto=pid, tentativas=3)
+
+
+def separar_central(pid, nome):
+    """Casa instalada ANTES de 04/12: a Central passa a rodar com a conta só dela (o que a instalação faz hoje), a conta
+    padrão perde o poder de construir e todo balde ganha a trava. Nenhum dado muda. Ordem segura: dá o novo → troca →
+    confere que a Central subiu com a conta nova → só então tira o velho (parou no meio = nada quebra; rodar de novo
+    continua). Uso: python3 instalar.py --separar-central PROJETO NOME"""
+    num = g("projects", "describe", pid, js=True)["projectNumber"]
+    computa = f"{num}-compute@developer.gserviceaccount.com"
+    servico, job = f"central-{nome}", f"medicus-{nome}"
+    if g("run", "jobs", "describe", job, f"--region={REG}", projeto=pid, checar=False).returncode:
+        job = f"medico-{nome}"  # casa da 1ª geração
+    t = g("run", "jobs", "describe", job, f"--region={REG}", projeto=pid, js=True)["spec"]["template"]["spec"]["template"]["spec"]
+    medico = t["serviceAccountName"]
+    memoria = next(e["value"] for e in t["containers"][0]["env"] if e["name"] == "BUCKET")
+    s = g("run", "services", "describe", servico, f"--region={REG}", projeto=pid, js=True)
+    segredos = sorted({e["valueFrom"]["secretKeyRef"]["name"] for e in s["spec"]["template"]["spec"]["containers"][0].get("env", [])
+                       if "valueFrom" in e})  # os que a Central usa HOJE (casa antiga pode ter outros nomes)
+    central = conta_da_central(pid, nome, segredos)
+    porteiro_papel(pid, servico, f"serviceAccount:{central}", "roles/iap.admin")
+    pulso = g("run", "jobs", "describe", f"pulsus-{nome}", f"--region={REG}", projeto=pid, checar=False).returncode == 0
+    if pulso:
+        g("run", "jobs", "add-iam-policy-binding", f"pulsus-{nome}", f"--region={REG}", f"--member=serviceAccount:{central}",
+          "--role=roles/run.invoker", projeto=pid, tentativas=4)
+    g("iam", "service-accounts", "add-iam-policy-binding", central, f"--member=serviceAccount:{medico}",
+      "--role=roles/iam.serviceAccountUser", projeto=pid, tentativas=4)
+    url = f"gs://{memoria}/config/{servico}.json"
+    m = json.loads(g("storage", "cat", url, projeto=pid).stdout)
+    m["template"]["serviceAccount"] = central  # o molde com que o Medicus reconstrói: senão um REINICIAR voltaria à velha
+    gravar_objeto(pid, url, json.dumps(m))
+    g("run", "services", "update", servico, f"--service-account={central}", f"--region={REG}", projeto=pid, tentativas=3, pausa=20)
+    s = g("run", "services", "describe", servico, f"--region={REG}", projeto=pid, js=True)
+    st = s.get("status", {})
+    pronta = any(c.get("type") == "Ready" and c.get("status") == "True" for c in st.get("conditions", []))
+    if (s["spec"]["template"]["spec"].get("serviceAccountName") != central or not pronta
+            or st.get("latestReadyRevisionName") != st.get("latestCreatedRevisionName")):
+        falha("a Central não subiu com a conta nova", "nada antigo foi tirado: ela segue no ar como estava; rode de novo")
+    # quem ATENDE tem de ser a revisão nova: tráfego preso numa antiga (volta de versão) ainda roda com a conta velha
+    if {x.get("revisionName") for x in st.get("traffic", []) if x.get("percent")} != {st.get("latestReadyRevisionName")}:
+        falha("o tráfego da Central está preso numa revisão antiga (volta de versão?)",
+              "nada antigo foi tirado: resolva a versão no ar pela cabine e rode de novo")
+    for s_ in segredos:
+        tirar("secrets", "remove-iam-policy-binding", s_, f"--member=serviceAccount:{computa}",
+              "--role=roles/secretmanager.secretAccessor", projeto=pid)
+    tirar("iap", "web", "remove-iam-policy-binding", f"--member=serviceAccount:{computa}", "--role=roles/iap.admin",
+          f"--region={REG}", "--resource-type=cloud-run", f"--service={servico}", projeto=pid)
+    if pulso:
+        tirar("run", "jobs", "remove-iam-policy-binding", f"pulsus-{nome}", f"--region={REG}",
+              f"--member=serviceAccount:{computa}", "--role=roles/run.invoker", projeto=pid)
+    tirar("iam", "service-accounts", "remove-iam-policy-binding", computa, f"--member=serviceAccount:{medico}",
+          "--role=roles/iam.serviceAccountUser", projeto=pid)
+    fechar_depois_de_construir(pid, computa)
+    print(f"✅ {servico}: roda com a conta só dela; a conta padrão não lê os segredos nem constrói; baldes travados")
+
+
+def ligar_pulso(pid, nome, url, servico, central, imagem):
     """O PULSO da Central: agenda do CLIENTE (a cada 15 min) → job pulsus → POST /tarefas/pulso pelo porteiro.
     Sem relógio dentro da Central: ela é cobrada só enquanto atende e o banco dorme quando ninguém usa (medido no
     ensaio: CPU sempre ligada ~US$ 62/mês + banco acordado 24 h). É do cliente: fica se ele sair. Rodar de novo só confere."""
@@ -517,7 +600,7 @@ def ligar_pulso(pid, nome, url, servico, computa, imagem):
     g("run", "jobs", "deploy", job, f"--image={imagem}", f"--region={REG}", f"--service-account={sa}",
       f"--set-env-vars=CENTRAL_URL={url}", "--max-retries=0", "--task-timeout=900", "--memory=512Mi", projeto=pid,
       tentativas=3, pausa=20)
-    for membro in (f"serviceAccount:{sa}", f"serviceAccount:{computa}"):  # a agenda roda o job; a Central cutuca
+    for membro in (f"serviceAccount:{sa}", f"serviceAccount:{central}"):  # a agenda roda o job; a Central cutuca
         g("run", "jobs", "add-iam-policy-binding", job, f"--region={REG}", f"--member={membro}", "--role=roles/run.invoker",
           projeto=pid, tentativas=4)
     uri = f"https://run.googleapis.com/v2/projects/{pid}/locations/{REG}/jobs/{job}:run"
@@ -683,37 +766,37 @@ def main():
                 js=True)["image_summary"]["digest"]
         img[parte] = f"{repo}/{parte}@{dig}"
         print(f"   {parte}: pronto")
+    fechar_depois_de_construir(pid, computa)
 
     passo(6, "a Central de boas-vindas, atrás do porteiro Google")
     servico = f"central-{nome}"
     medico = f"medicus-{nome}@{pid}.iam.gserviceaccount.com"
     dono = g("config", "get-value", "account").stdout.strip().lower()
     url = f"https://{servico}-{num}.{REG}.run.app"
-    for s_ in (f"{nome}-db", "central-chave"):
-        papel_cofre(pid, s_, f"serviceAccount:{computa}", "roles/secretmanager.secretAccessor")
+    central = conta_da_central(pid, nome, (f"{nome}-db", "central-chave"))
     # O MESMO modelo das Centrais da Forma: a Central de verdade chega depois só trocando a imagem (entrega assinada)
     env = {"FORMA_PORTEIRO": "iap", "FORMA_IAP_AUD": f"/projects/{num}/locations/{REG}/services/{servico}",
            "FORMA_ADMINS": dono, "FORMA_MEDICO": medico, "NEOTASS_WORKER": "on", "PUBLIC_APP_URL": url,
            "CENTRAL": servico, "VERSAO": img["boas_vindas"].rsplit(":", 1)[1][:12], **pulso_env(pid, nome)}
     seg = {"DATABASE_URL": f"{nome}-db", "NEOTASS_CHAVE_SEGREDOS": "central-chave"}
     g("run", "deploy", servico, f"--image={img['boas_vindas']}", f"--region={REG}", "--no-allow-unauthenticated", "--iap",
-      f"--service-account={computa}", "--min-instances=0", "--max-instances=2", "--memory=1Gi", "--cpu=1",
+      f"--service-account={central}", "--min-instances=0", "--max-instances=2", "--memory=1Gi", "--cpu=1",
       "--concurrency=40", "--timeout=900", "--set-env-vars=" + ",".join(f"{k}={v}" for k, v in env.items()),
       "--set-secrets=" + ",".join(f"{k}={v}:latest" for k, v in seg.items()), projeto=pid, tentativas=3, pausa=20)
     g("run", "services", "update-traffic", servico, "--to-latest", f"--region={REG}", projeto=pid)
     g("run", "services", "add-iam-policy-binding", servico, f"--region={REG}", "--role=roles/run.invoker",
       f"--member=serviceAccount:service-{num}@gcp-sa-iap.iam.gserviceaccount.com", projeto=pid, tentativas=4)
     # dono entra; a Central administra SÓ o próprio porteiro (Pessoas põe/tira e-mails)
-    for membro, papel in ((f"user:{dono}", "roles/iap.httpsResourceAccessor"), (f"serviceAccount:{computa}", "roles/iap.admin")):
+    for membro, papel in ((f"user:{dono}", "roles/iap.httpsResourceAccessor"), (f"serviceAccount:{central}", "roles/iap.admin")):
         porteiro_papel(pid, servico, membro, papel)
     # a fábrica da IMCORPTEC pode ENTREGAR imagem no seu repositório (não publica: só o Medicus, com digital)
     g("artifacts", "repositories", "add-iam-policy-binding", "imperium", f"--location={REG}",
       f"--member=serviceAccount:{IMC['fabrica']}", "--role=roles/artifactregistry.writer", projeto=pid, tentativas=4)
-    ligar_pulso(pid, nome, url, servico, computa, img["pulsus"])
+    ligar_pulso(pid, nome, url, servico, central, img["pulsus"])
     v, m = alarme_orcamento(pid, nome)
     print(f"   ok: alarme de gasto do Google em {m} {v}/mês (e-mail para quem administra a cobrança)")
     modelo = {"ingress": "INGRESS_TRAFFIC_ALL", "iapEnabled": True, "template": {
-        "serviceAccount": computa, "scaling": {"minInstanceCount": 0, "maxInstanceCount": 2},
+        "serviceAccount": central, "scaling": {"minInstanceCount": 0, "maxInstanceCount": 2},
         "maxInstanceRequestConcurrency": 40, "timeout": "900s",  # 900 s: o pulso (fila + captação) cabe num pedido
         "containers": [{"image": img["boas_vindas"], "env": [{"name": k, "value": v} for k, v in env.items()] + [
             {"name": k, "valueSource": {"secretKeyRef": {"secret": v, "version": "latest"}}} for k, v in seg.items()],
@@ -745,8 +828,8 @@ def main():
     papel_projeto(pid, m, "roles/run.invoker")
     g("artifacts", "repositories", "add-iam-policy-binding", "imperium", f"--location={REG}", f"--member={m}",
       "--role=roles/artifactregistry.reader", projeto=pid, tentativas=4)
-    g("iam", "service-accounts", "add-iam-policy-binding", computa, f"--member={m}",
-      "--role=roles/iam.serviceAccountUser", projeto=pid, tentativas=4)
+    g("iam", "service-accounts", "add-iam-policy-binding", central, f"--member={m}",
+      "--role=roles/iam.serviceAccountUser", projeto=pid, tentativas=4)  # republicar a Central (com a conta dela)
     # o Medicus examina a Central passando pelo porteiro com um JWT assinado por ele mesmo (doc do IAP)
     g("iam", "service-accounts", "add-iam-policy-binding", medico, f"--member={m}",
       "--role=roles/iam.serviceAccountTokenCreator", projeto=pid, tentativas=4)
@@ -844,6 +927,12 @@ def _org(chave):
 
 if __name__ == "__main__":
     try:
-        main()
+        if sys.argv[1:2] == ["--separar-central"]:  # casa instalada antes de 04/12
+            if not (len(sys.argv) == 4 and re.fullmatch(r"[a-z][a-z0-9-]{5,29}", sys.argv[2])
+                    and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,21}", sys.argv[3])):
+                falha("uso: python3 instalar.py --separar-central PROJETO NOME", "ex.: imperium-acme-1a2b acme")
+            separar_central(*sys.argv[2:4])
+        else:
+            main()
     except KeyboardInterrupt:
         print("\n   interrompido. Rode de novo para continuar.")
