@@ -8,14 +8,18 @@ Memória (marca de verde, nonces, modelo do serviço) fica no armazenamento do c
 """
 import base64
 import datetime as dt
+import gzip
 import hashlib
+import io
 import json
 import os
 import secrets
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import zlib
 
 import gcp_rest as G
 import integracoes as INT
@@ -101,16 +105,47 @@ def esperar_ops(ops):
 LIMITE_CAPACIDADE = 0.85
 
 
-def exame_capacidade():
-    """Banco perto do limite do plano (Neon: grátis ≈ 512 MB; cheio = gravações FALHAM). A 85% avisa o cliente a subir o
-    plano ANTES de parar. Sem dado do Neon, não acusa (falha do Neon é do exame 'banco'; alarme falso é ruído)."""
+# Plano GRÁTIS do Neon, por projeto e por mês (doc do Neon, conferida em 03/12): acabou = banco SUSPENSO até o mês virar.
+NEON_GRATIS_CU_H, NEON_GRATIS_TRAFEGO = 100, 5 * 10**9
+
+
+def plano_vai_estourar(p, agora):
+    """Função pura (prova_capacidade.py). Projeto do plano grátis: as CU-hora ou o tráfego do mês acabam antes do fim
+    do ciclo? Avisa com 80% já usado, ou pela PREVISÃO no ritmo atual a partir de 20% do ciclo (antes disso, o ritmo
+    de 1–2 dias engana). Plano pago não suspende: é o exame de gasto. Dado estranho/ausente: não acusa."""
+    if not str((p.get("owner") or {}).get("subscription_type", "")).startswith("free"):
+        return False
     try:
-        limite = np()["project"].get("branch_logical_size_limit_bytes")
+        ini, fim = (dt.datetime.fromisoformat(str(p[k]).replace("Z", "+00:00")).timestamp()
+                    for k in ("consumption_period_start", "consumption_period_end"))
+        frac = (agora - ini) / (fim - ini)
+    except (KeyError, ValueError, ZeroDivisionError):
+        frac = 0
+    for usado, teto in ((p.get("compute_time_seconds"), NEON_GRATIS_CU_H * 3600),
+                        (p.get("data_transfer_bytes"), NEON_GRATIS_TRAFEGO)):
+        if type(usado) is not int:
+            continue
+        if usado >= 0.8 * teto or (0.2 <= frac < 1 and usado / frac >= teto):
+            return True
+    return False
+
+
+def exame_capacidade():
+    """Banco perto do limite do plano: espaço (cheio = gravações FALHAM; a 85% avisa) e, no plano grátis, as horas de
+    computação e o tráfego do mês (acabou = banco SUSPENSO — achado de 03/12: a regra antiga da ronda gastava 176 CU-h
+    num mês de 100). Avisa o cliente a subir o plano ANTES de parar. Sem dado do Neon, não acusa (é o exame 'banco')."""
+    try:
+        proj = np()["project"]
+        limite = proj.get("branch_logical_size_limit_bytes")
         usado = branch_padrao().get("logical_size")
     except Exception:  # noqa: BLE001
         return set()
     if isinstance(limite, int) and isinstance(usado, int) and limite > 0 and usado >= LIMITE_CAPACIDADE * limite:
         diario("CAPACIDADE", usado_mb=usado // 2**20, limite_mb=limite // 2**20)
+        return {"capacidade"}
+    if plano_vai_estourar(proj, time.time()):
+        diario("CAPACIDADE_PLANO", cu_h=proj.get("compute_time_seconds", 0) // 3600,
+               trafego_mb=(proj.get("data_transfer_bytes") or 0) // 10**6)
         return {"capacidade"}
     return set()
 
@@ -159,6 +194,477 @@ def exame_gasto():
         diario("GASTO", cu_h=seg // 3600, alerta_cu_h=NEON_CU_H_ALERTA)
         return {"gasto"}
     return set()
+
+
+# ───────── ARCA: cópia dos dados FORA do Neon (03/12) ─────────
+# A FOTO volta do histórico do Neon, que cobre poucas horas no plano grátis e some junto com a conta do Neon: apagado
+# por engano na sexta e visto na segunda = perdido. A Arca grava de madrugada uma cópia completa no armazenamento DO
+# CLIENTE (São Paulo; a IMCORPTEC não tem leitura nele), de carona num exame completo (não acorda o banco à toa), num
+# retrato único do banco (REPEATABLE READ: nenhuma tabela "no meio" de outra), parte por parte, com o md5 calculado
+# pelo Google conferido, manifesto por último (cópia sem manifesto não existe). Nada mudou desde a última = não copia
+# de novo (a impressão é calculada DENTRO do banco: zero tráfego). Guarda 35 dias + a última de cada mês por 12 meses.
+# Volta só em banco VAZIO, numa transação só, conferindo o md5 de cada parte e o sha256 e a impressão de cada tabela:
+# ou volta tudo conferido, ou nada muda. Dono e permissões voltam iguais (o 'acta' continua só-acrescenta para o app).
+# Provado ida e volta num Postgres de verdade, com mutantes: prova_arca.py.
+ARCA, ARCA_ESTADO = "copias/", "estado/arca.json"
+ARCA_A_CADA = int(os.environ.get("ARCA_A_CADA_S", "86400"))
+ARCA_ATRASO = 2 * 86400 + 4 * 3600  # sem cópia boa há mais que isso: exame "copia" (chama a equipe)
+ARCA_TENTA_A_CADA = 3600  # tentativa que não copiou (falha ou verba): a próxima só 1 h depois
+ARCA_PARTE = 64 << 20  # bytes comprimidos por parte (a memória do job aguenta folgado)
+ARCA_TEMPO = 540  # s: a cópia cabe na ronda (a trava vale 15 min; a cabine acusa silêncio em 15 min)
+ARCA_DIAS, ARCA_MESES = 35, 12
+ARCA_VERBA_GRATIS = NEON_GRATIS_TRAFEGO // 5  # plano grátis: a cópia gasta no máximo 1/5 do tráfego do mês
+FUSO_SP = dt.timezone(dt.timedelta(hours=-3))  # São Paulo (sem horário de verão desde 2019)
+_ARCA_ESQ = "n.nspname NOT IN ('pg_catalog', 'information_schema') AND left(n.nspname, 3) <> 'pg_'"
+# a mesma sessão na ida e na volta: nomes sempre com esquema, datas e números num formato só, sem depender do servidor
+_ARCA_SESSAO = ("SET LOCAL search_path = pg_catalog; SET LOCAL DateStyle = 'ISO, YMD'; SET LOCAL IntervalStyle = 'postgres';"
+                " SET LOCAL TimeZone = 'UTC'; SET LOCAL extra_float_digits = 3; SET LOCAL bytea_output = 'hex'")
+_ARCA_NAO_SABE = f"""
+SELECT 'tabela particionada, herdada ou externa' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE {_ARCA_ESQ} AND (c.relkind IN ('p', 'f') OR c.relispartition OR EXISTS (SELECT FROM pg_inherits i WHERE i.inhrelid = c.oid))
+UNION ALL SELECT 'visão' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {_ARCA_ESQ} AND c.relkind IN ('v', 'm')
+UNION ALL SELECT 'função' FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+ WHERE {_ARCA_ESQ} AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')
+UNION ALL SELECT 'gatilho' FROM pg_trigger t WHERE NOT t.tgisinternal
+UNION ALL SELECT 'regra de reescrita' FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class
+ JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {_ARCA_ESQ} AND c.relkind = 'r'
+UNION ALL SELECT 'regra por linha (RLS)' FROM pg_policy
+UNION ALL SELECT 'permissão por coluna' FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+ JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {_ARCA_ESQ} AND a.attacl IS NOT NULL
+UNION ALL SELECT 'tipo próprio' FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+ WHERE {_ARCA_ESQ} AND (t.typtype IN ('e', 'd', 'r', 'm') OR (t.typtype = 'c' AND (SELECT relkind FROM pg_class WHERE oid = t.typrelid) = 'c'))
+ AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.objid = t.oid AND d.deptype = 'e')
+UNION ALL SELECT 'sequência solta' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE {_ARCA_ESQ} AND c.relkind = 'S' AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.objid = c.oid AND d.deptype IN ('a', 'i'))
+UNION ALL SELECT 'objeto grande (large object)' FROM pg_largeobject_metadata"""
+_ARCA_ACESSO = ("SELECT CASE WHEN a.grantee = 0 THEN '' ELSE pg_get_userbyid(a.grantee) END, a.privilege_type, a.is_grantable "
+                "FROM aclexplode(%s::aclitem[]) a WHERE a.grantee <> %s::oid ORDER BY 1, 2")
+
+
+def _arca_acesso(c, acl, dono_oid):
+    return [list(r) for r in c.execute(_ARCA_ACESSO, (acl, dono_oid))]
+
+
+def arca_tabelas(c):
+    """(esquemas, tabelas, extensões): tudo o que é preciso para reconstruir as tabelas num banco vazio. O que a Arca
+    não sabe reconstruir (visão, função, gatilho…) faz a cópia FALHAR alto — cópia que perde coisa calada é pior que
+    nenhuma (o exame 'copia' chama a equipe)."""
+    nao = sorted({r[0] for r in c.execute(_ARCA_NAO_SABE)})
+    if nao:
+        raise ValueError("a Arca não sabe copiar: " + ", ".join(nao))
+    ext = [r[0] for r in c.execute("SELECT extname FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY 1")]
+    tabs = []
+    for oid, esq, nome, dono, dono_oid, acl in c.execute(
+            "SELECT c.oid, n.nspname, c.relname, pg_get_userbyid(c.relowner), c.relowner, c.relacl::text "
+            f"FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {_ARCA_ESQ} AND c.relkind = 'r' "
+            "ORDER BY 2, 3").fetchall():
+        cols = [dict(zip(("nome", "tipo", "notnull", "identidade", "gerada", "expr", "colacao"), r)) for r in c.execute(
+            "SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity::text, a.attgenerated::text,"
+            " pg_get_expr(d.adbin, d.adrelid), CASE WHEN a.attcollation <> t.typcollation THEN co.collname END "
+            "FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid "
+            "AND d.adnum = a.attnum LEFT JOIN pg_collation co ON co.oid = a.attcollation "
+            "WHERE a.attrelid = %s AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum", (oid,))]
+        seqs = []
+        for r in c.execute(
+                "SELECT sn.nspname, s.relname, a.attname, d.deptype = 'i', format_type(q.seqtypid, NULL), q.seqincrement,"
+                " q.seqmin, q.seqmax, q.seqstart, q.seqcache, q.seqcycle, s.relacl::text, s.relowner "
+                "FROM pg_depend d JOIN pg_class s ON s.oid = d.objid AND s.relkind = 'S' "
+                "JOIN pg_namespace sn ON sn.oid = s.relnamespace JOIN pg_sequence q ON q.seqrelid = s.oid "
+                "JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid "
+                "WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjid = %s "
+                "AND d.deptype IN ('a', 'i') ORDER BY 2", (oid,)).fetchall():
+            s = dict(zip(("esquema", "nome", "coluna", "identidade", "tipo", "inc", "min", "max", "inicio", "cache", "ciclo"), r))
+            s["acesso"] = _arca_acesso(c, r[11], r[12])
+            seqs.append(s)
+        tabs.append({
+            "esquema": esq, "nome": nome, "dono": dono, "colunas": cols, "sequencias": seqs,
+            "restricoes": [list(r) for r in c.execute(
+                "SELECT k.conname, pg_get_constraintdef(k.oid), k.contype::text, (SELECT n2.nspname || '.' || c2.relname "
+                "FROM pg_class c2 JOIN pg_namespace n2 ON n2.oid = c2.relnamespace WHERE c2.oid = k.confrelid) "
+                "FROM pg_constraint k WHERE k.conrelid = %s AND k.contype IN ('p', 'u', 'c', 'f', 'x') "
+                "ORDER BY k.contype = 'f', k.conname", (oid,))],
+            "indices": [r[0] for r in c.execute(
+                "SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i WHERE i.indrelid = %s AND NOT EXISTS (SELECT FROM "
+                "pg_constraint k WHERE k.conindid = i.indexrelid AND k.conrelid = i.indrelid AND k.contype IN ('p', 'u', 'x'))"
+                " ORDER BY 1", (oid,))],
+            "acesso": _arca_acesso(c, acl, dono_oid)})
+    esqs = [{"nome": n, "acesso": _arca_acesso(c, acl, d)} for n, acl, d in c.execute(
+        "SELECT n.nspname, coalesce(n.nspacl, acldefault('n', n.nspowner))::text, n.nspowner FROM pg_namespace n "
+        "WHERE n.nspname = ANY(%s) ORDER BY 1", (sorted({t["esquema"] for t in tabs}),)).fetchall()]
+    return esqs, tabs, ext
+
+
+def _arca_nome(t):
+    return sql.SQL("{}.{}").format(sql.Identifier(t["esquema"]), sql.Identifier(t["nome"]))
+
+
+def arca_impressao(c, t):
+    """Impressão de uma tabela calculada DENTRO do banco (só volta um número): linhas + soma de 64 bits do md5 de cada
+    linha. Não depende da ordem; nada de dado trafega."""
+    n, s = c.execute(sql.SQL("SELECT count(*), coalesce(sum(('x' || left(md5(_arca_::text), 16))::bit(64)::bigint), 0)::text"
+                             " FROM {} _arca_").format(_arca_nome(t))).fetchone()
+    return [n, s]
+
+
+def _arca_retrato(c, gravar, carimbo_, anterior, cabe):
+    t0 = time.time()
+    esqs, tabelas, ext = arca_tabelas(c)
+    esquema = hashlib.sha256(json.dumps([esqs, tabelas, ext], sort_keys=True).encode()).hexdigest()
+    imp = {f"{t['esquema']}.{t['nome']}": arca_impressao(c, t) for t in tabelas}
+    if anterior and anterior.get("esquema") == esquema and anterior.get("impressao") == imp:
+        return "igual"
+    if not cabe():
+        return "verba"
+    pref, lidos = f"{ARCA}{carimbo_}/", 0
+
+    def parte(i, partes, buf):
+        obj = f"{pref}{i:05d}-{len(partes):05d}.csv.gz"
+        dados = buf.getvalue()
+        partes.append({"obj": obj, "md5": gravar(obj, dados), "bytes": len(dados)})
+
+    for i, t in enumerate(tabelas):
+        h, partes, n = hashlib.sha256(), [], 0
+        buf = io.BytesIO()
+        z = gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=1, mtime=0)
+        with c.cursor().copy(sql.SQL("COPY {} TO STDOUT (FORMAT csv)").format(_arca_nome(t))) as cp:
+            for bloco in cp:
+                h.update(bloco)
+                z.write(bloco)
+                n += len(bloco)
+                if buf.tell() >= ARCA_PARTE:
+                    z.close()
+                    parte(i, partes, buf)
+                    buf = io.BytesIO()
+                    z = gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=1, mtime=0)
+                if time.time() - t0 > ARCA_TEMPO:
+                    raise TimeoutError(f"a cópia passou de {ARCA_TEMPO} s: o banco é grande demais para a cópia na ronda")
+        z.close()
+        parte(i, partes, buf)
+        for s in t["sequencias"]:  # depois dos dados: o valor guardado é ≥ todo id copiado
+            s["valor"] = list(c.execute(sql.SQL("SELECT last_value, is_called FROM {}.{}").format(
+                sql.Identifier(s["esquema"]), sql.Identifier(s["nome"]))).fetchone())
+        t.update(partes=partes, sha256=h.hexdigest(), bytes=n)
+        lidos += n
+    man = {"versao": 1, "cliente": CLIENTE, "carimbo": carimbo_, "quando": time.time(), "esquema": esquema,
+           "impressao": imp, "esquemas": esqs, "extensoes": ext, "tabelas": tabelas, "bytes": lidos,
+           "pg": c.execute("SHOW server_version_num").fetchone()[0]}
+    gravar(f"{pref}manifesto.json", json.dumps(man, ensure_ascii=False).encode())  # por último: só agora a cópia existe
+    return man
+
+
+def arca_copiar(c, gravar, carimbo_, anterior=None, cabe=lambda: True):
+    """Uma cópia completa num retrato único do banco. `gravar(obj, bytes) -> md5` cria e confere. Devolve o manifesto,
+    "igual" (nada mudou desde `anterior`: nada é lido) ou "verba" (mudou, mas não cabe no plano grátis agora)."""
+    c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    try:
+        c.execute(_ARCA_SESSAO)
+        return _arca_retrato(c, gravar, carimbo_, anterior, cabe)
+    finally:
+        try:
+            c.execute("ROLLBACK")  # só leitura: nada a confirmar
+        except Exception:  # noqa: BLE001 — conexão quebrada no meio: o erro que importa é o de dentro
+            pass
+
+
+def _arca_conceder(c, alvo, tipo, acesso):
+    for quem, priv, repassa in acesso:
+        assert priv.replace(" ", "").isalpha() and priv.isupper(), priv  # vem do catálogo; nunca texto livre
+        c.execute(sql.SQL("GRANT {} ON {} {} TO {}{}").format(
+            sql.SQL(priv), sql.SQL(tipo), alvo, sql.Identifier(quem) if quem else sql.SQL("PUBLIC"),
+            sql.SQL(" WITH GRANT OPTION" if repassa else "")))
+
+
+def _arca_tabela(x, t, man, ler):
+    """Cria uma tabela, enche, confere (sha256 + impressão dentro do banco), sequências, restrições, índices e
+    permissões. Na conexão `x`, já com o papel do dono."""
+    alvo, chave = _arca_nome(t), f"{t['esquema']}.{t['nome']}"
+    for s in t["sequencias"]:
+        if not s["identidade"]:
+            x.execute(sql.SQL("CREATE SEQUENCE {}.{} AS {} INCREMENT {} MINVALUE {} MAXVALUE {} START {} CACHE {} {}").format(
+                sql.Identifier(s["esquema"]), sql.Identifier(s["nome"]), sql.SQL(s["tipo"]), *map(sql.Literal, (
+                    s["inc"], s["min"], s["max"], s["inicio"], s["cache"])), sql.SQL("CYCLE" if s["ciclo"] else "NO CYCLE")))
+    cols = []
+    for col in t["colunas"]:
+        p = [sql.Identifier(col["nome"]), sql.SQL(col["tipo"])]
+        if col["colacao"]:
+            p.append(sql.SQL("COLLATE {}").format(sql.Identifier(col["colacao"])))
+        if col["gerada"]:
+            p.append(sql.SQL("GENERATED ALWAYS AS ({}) STORED").format(sql.SQL(col["expr"])))
+        elif col["identidade"]:
+            p.append(sql.SQL("GENERATED ALWAYS AS IDENTITY" if col["identidade"] == "a" else "GENERATED BY DEFAULT AS IDENTITY"))
+        elif col["expr"] is not None:
+            p.append(sql.SQL("DEFAULT {}").format(sql.SQL(col["expr"])))
+        if col["notnull"]:
+            p.append(sql.SQL("NOT NULL"))
+        cols.append(sql.SQL(" ").join(p))
+    x.execute(sql.SQL("CREATE TABLE {} ({})").format(alvo, sql.SQL(", ").join(cols)))
+    h = hashlib.sha256()
+    with x.cursor().copy(sql.SQL("COPY {} FROM STDIN (FORMAT csv)").format(alvo)) as cp:
+        for p in t["partes"]:
+            dados = ler(p["obj"])
+            if dados is None or base64.b64encode(hashlib.md5(dados).digest()).decode() != p["md5"]:
+                raise ValueError(f"{p['obj']}: parte sumida, adulterada ou corrompida")
+            z = zlib.decompressobj(31)
+            for k in range(0, len(dados), 1 << 20):
+                bruto = z.decompress(dados[k:k + (1 << 20)])
+                h.update(bruto)
+                cp.write(bruto)
+            bruto = z.flush()
+            h.update(bruto)
+            cp.write(bruto)
+            if not z.eof:
+                raise ValueError(f"{p['obj']}: parte cortada")
+    if h.hexdigest() != t["sha256"]:
+        raise ValueError(f"{chave}: os dados não são os da cópia")
+    if arca_impressao(x, t) != man["impressao"][chave]:
+        raise ValueError(f"{chave}: o que entrou no banco não é o que saiu")
+    for s in t["sequencias"]:
+        if s["identidade"]:
+            seq = x.execute("SELECT pg_get_serial_sequence(format('%%I.%%I', %s::text, %s::text), %s)",
+                            (t["esquema"], t["nome"], s["coluna"])).fetchone()[0]
+        else:
+            x.execute(sql.SQL("ALTER SEQUENCE {}.{} OWNED BY {}.{}").format(
+                sql.Identifier(s["esquema"]), sql.Identifier(s["nome"]), alvo, sql.Identifier(s["coluna"])))
+            seq = x.execute("SELECT format('%%I.%%I', %s::text, %s::text)", (s["esquema"], s["nome"])).fetchone()[0]
+        x.execute("SELECT setval(%s::regclass, %s, %s)", (seq, *s["valor"]))
+        _arca_conceder(x, sql.SQL(seq), "SEQUENCE", s["acesso"])
+    for nome, defi, tipo, _ in t["restricoes"]:
+        if tipo != "f":
+            x.execute(sql.SQL("ALTER TABLE {} ADD CONSTRAINT {} {}").format(alvo, sql.Identifier(nome), sql.SQL(defi)))
+    for ix in t["indices"]:
+        x.execute(ix)
+    _arca_conceder(x, alvo, "TABLE", t["acesso"])
+    return man["impressao"][chave][0]
+
+
+def _arca_desfazer(x, comando="ROLLBACK"):
+    try:
+        x.execute(comando)
+    except Exception:  # noqa: BLE001 — conexão quebrada: o erro que importa é o original
+        pass
+
+
+def arca_voltar(c, man, ler, outros=None):
+    """Põe a cópia num banco VAZIO (desastre: banco novo). Depois, rodar o preparo da casa (é idempotente).
+    `c` = conexão do dono do banco; `outros` = {papel: conexão} para as tabelas de um dono que ele não pode assumir —
+    no Neon o dono do banco NÃO vira o papel do app (medido 03/12) e 17 de 20 tabelas da 'ensaio' são do app.
+    Cada dono cria as suas na própria conexão; todas as transações ficam abertas até TUDO conferir (md5 de cada parte,
+    sha256 e impressão de cada tabela) e só então confirmam. Falha antes: nada entra. Falha numa confirmação depois de
+    outra já confirmada (rede caindo no segundo exato): apaga o que entrou — o banco volta a ficar sem tabelas.
+    `ler(obj) -> bytes | None`. Devolve {tabela: linhas}."""
+    if man.get("versao") != 1:
+        raise ValueError("manifesto de versão desconhecida")
+    eu = c.execute("SELECT current_user").fetchone()[0]
+    quem = {}
+    for d in sorted({t["dono"] for t in man["tabelas"]}):
+        if d == eu or c.execute("SELECT pg_has_role(current_user, %s, 'SET')", (d,)).fetchone()[0]:
+            quem[d] = c
+        elif d in (outros or {}):
+            quem[d] = outros[d]
+        else:
+            raise ValueError(f"as tabelas de {d} só voltam com uma conexão desse papel (o dono do banco não vira {d})")
+    dono_de = {f"{t['esquema']}.{t['nome']}": t["dono"] for t in man["tabelas"]}
+    for t in man["tabelas"]:
+        for nome, _, tipo, ref in t["restricoes"]:
+            if tipo == "f" and quem[dono_de.get(ref, t["dono"])] is not quem[t["dono"]]:
+                raise ValueError(f"{nome}: chave estrangeira entre tabelas que voltam por conexões diferentes")
+    conexoes = list({id(x): x for x in quem.values()}.values())
+    c.execute("BEGIN")  # 1) esquemas e permissões (o dono do banco): o app precisa poder criar as tabelas dele
+    try:
+        c.execute(_ARCA_SESSAO)
+        if c.execute(f"SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {_ARCA_ESQ} "
+                     "AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')").fetchone()[0]:
+            raise ValueError("o banco de destino não está vazio: a Arca nunca volta por cima de nada")
+        for e in man["extensoes"]:
+            c.execute(sql.SQL("CREATE EXTENSION IF NOT EXISTS {}").format(sql.Identifier(e)))
+        for e in man["esquemas"]:
+            nome = sql.Identifier(e["nome"])
+            c.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(nome))
+            c.execute(sql.SQL("REVOKE ALL ON SCHEMA {} FROM PUBLIC").format(nome))
+            _arca_conceder(c, nome, "SCHEMA", e["acesso"])
+    except BaseException:
+        _arca_desfazer(c)
+        raise
+    c.execute("COMMIT")
+
+    def papel(x, d):
+        x.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(d)) if x is c and d != eu else sql.SQL("RESET ROLE"))
+
+    for x in conexoes:  # 2) as tabelas, cada dono na sua conexão
+        x.execute("BEGIN")
+        x.execute(_ARCA_SESSAO)
+    try:
+        linhas = {}
+        for t in man["tabelas"]:
+            papel(quem[t["dono"]], t["dono"])
+            linhas[f"{t['esquema']}.{t['nome']}"] = _arca_tabela(quem[t["dono"]], t, man, ler)
+        for t in man["tabelas"]:  # chaves estrangeiras por último: todas as tabelas já estão cheias
+            for nome, defi, tipo, _ in t["restricoes"]:
+                if tipo == "f":
+                    papel(quem[t["dono"]], t["dono"])
+                    quem[t["dono"]].execute(sql.SQL("ALTER TABLE {} ADD CONSTRAINT {} {}").format(
+                        _arca_nome(t), sql.Identifier(nome), sql.SQL(defi)))
+        for x in conexoes:
+            x.execute("RESET ROLE")
+    except BaseException:
+        for x in conexoes:
+            _arca_desfazer(x)
+        raise
+    feitas = []
+    try:
+        for x in conexoes:  # 3) tudo conferido: confirma
+            x.execute("COMMIT")
+            feitas.append(x)
+    except BaseException:
+        for x in conexoes:
+            if x not in feitas:
+                _arca_desfazer(x)
+        for t in man["tabelas"]:
+            x = quem[t["dono"]]
+            if x in feitas:
+                cmd = [sql.SQL("DROP TABLE IF EXISTS {} CASCADE").format(_arca_nome(t))]
+                if x is c and t["dono"] != eu:
+                    cmd = [sql.SQL("BEGIN"), sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(t["dono"])), *cmd, sql.SQL("COMMIT")]
+                _arca_desfazer(x, sql.SQL("; ").join(cmd))
+        raise
+    return linhas
+
+
+def arca_gravar(obj, dados):
+    """Cria (nunca sobrescreve) e confere o md5 que o GOOGLE calculou do que chegou lá."""
+    md5 = base64.b64encode(hashlib.md5(dados).digest()).decode()
+    q = urllib.parse.urlencode({"uploadType": "media", "name": obj, "ifGenerationMatch": "0"})
+    try:
+        meta = G.req("POST", f"{G.GCS}/upload/storage/v1/b/{BUCKET}/o?{q}", bruto=dados,
+                     cab={"Content-Type": "application/octet-stream"})
+    except G.ErroGcp as e:
+        if e.status != 412:  # 412 = já existe (repetição depois de falha de rede): confere o que está lá
+            raise
+        meta = G.req("GET", f"{G.GCS}/storage/v1/b/{BUCKET}/o/{urllib.parse.quote(obj, safe='')}")
+    if meta.get("md5Hash") != md5 or int(meta.get("size", -1)) != len(dados):
+        raise IOError(f"{obj}: o armazenamento guardou diferente do que saiu do banco")
+    return md5
+
+
+def _arca_s(carimbo_):
+    return dt.datetime.strptime(carimbo_[:14], "%Y%m%d%H%M%S").replace(tzinfo=dt.timezone.utc).timestamp()
+
+
+def arca_manter(carimbos, agora, dias=ARCA_DIAS, meses=ARCA_MESES):
+    """Pura. Quais cópias ficam: todas dos últimos `dias` dias, a última de cada um dos últimos `meses` meses (de São
+    Paulo) e sempre a mais nova de todas (velha é melhor que nenhuma)."""
+    def mes(t):
+        d = dt.datetime.fromtimestamp(t, FUSO_SP)
+        return d.year * 12 + d.month - 1
+    fica = {c for c in carimbos if agora - _arca_s(c) <= dias * 86400}
+    ultima = {}
+    for c in sorted(carimbos):
+        ultima[mes(_arca_s(c))] = c
+    fica |= {c for m, c in ultima.items() if mes(agora) - m < meses}
+    return fica | ({max(carimbos)} if carimbos else set())
+
+
+def arca_limpar(agora):
+    """Apaga o que a retenção não guarda. Manifesto primeiro: cópia meio apagada nunca parece inteira. Cópia sem
+    manifesto só sai com mais de 1 dia (pode ser a de outra ronda, ainda gravando). Nome estranho: não toca."""
+    por = {}
+    for nome, _ in G.listar_tudo(BUCKET, ARCA, teto=200000):
+        c = nome[len(ARCA):].split("/", 1)[0]
+        if len(c) == 17 and c.isdigit():
+            por.setdefault(c, []).append(nome)
+    inteiras = [c for c, ns in por.items() if f"{ARCA}{c}/manifesto.json" in ns]
+    fica, apagadas = arca_manter(inteiras, agora), 0
+    for c, ns in sorted(por.items()):
+        if c in fica or (c not in inteiras and agora - _arca_s(c) < 86400):
+            continue
+        for n in sorted(ns, key=lambda n: not n.endswith("/manifesto.json")):
+            G.apagar(BUCKET, n)
+        apagadas += 1
+    return apagadas
+
+
+def arca_hora(est, agora):
+    """Pura. Hora de tentar? A primeira: já. Depois: de madrugada em SP (0h–6h) com ≥ 20 h da última boa, ou a
+    qualquer hora com ≥ 30 h. Nunca mais de uma tentativa por hora."""
+    if agora - est.get("tentou", -1e18) < ARCA_TENTA_A_CADA:
+        return False
+    ok = est.get("ultima_ok")
+    if ok is None:
+        return True
+    idade = agora - ok
+    return idade >= ARCA_A_CADA * 1.25 or (idade >= ARCA_A_CADA * 5 / 6 and dt.datetime.fromtimestamp(agora, FUSO_SP).hour < 6)
+
+
+def arca_cabe(est, agora, periodo):
+    """Pura. Plano grátis: o tráfego da cópia é dosado ao longo do ciclo do Neon, até 1/5 do grátis no ciclo."""
+    ini, fim = periodo
+    gasto = est.get("lidos_periodo", 0) if est.get("periodo") == ini else 0
+    return gasto + est.get("bytes", 0) <= ARCA_VERBA_GRATIS * min(1.0, (agora - ini + ARCA_A_CADA) / max(fim - ini, 1))
+
+
+def arca_exame(est, agora):
+    """Pura. Sem cópia boa há mais de ARCA_ATRASO: 'copia' (a equipe resolve) — ou 'capacidade' (o cliente sobe o plano)
+    quando o que impede é o tráfego do plano grátis."""
+    base = est.get("ultima_ok") or est.get("desde")
+    if base is None or agora - base <= ARCA_ATRASO:
+        return set()
+    return {"capacidade"} if est.get("motivo") == "verba" else {"copia"}
+
+
+def exame_copia():
+    est, _ = mem_ler(ARCA_ESTADO)
+    return arca_exame(est or {}, time.time())
+
+
+def _iso_s(x):
+    return dt.datetime.fromisoformat(str(x).replace("Z", "+00:00")).timestamp()
+
+
+def arca_ronda():
+    """Na ronda COMPLETA (o banco já está acordado): faz a cópia se é hora. Nunca derruba a ronda: falha vira registro
+    e, passado ARCA_ATRASO sem cópia boa, o exame 'copia' chama a equipe."""
+    agora = time.time()
+    try:
+        est = mem_ler(ARCA_ESTADO)[0] or {"desde": agora}
+        if not arca_hora(est, agora):
+            return []
+        est["tentou"] = agora
+        p = np()["project"]
+        gratis = str((p.get("owner") or {}).get("subscription_type", "")).startswith("free")
+        periodo = (_iso_s(p["consumption_period_start"]), _iso_s(p["consumption_period_end"])) if gratis else (None, None)
+        ultima = est.get("ultima")
+        anterior = est if ultima and G.ler(BUCKET, f"{ARCA}{ultima}/manifesto.json")[0] else None  # a última existe?
+        with adm() as c:
+            r = arca_copiar(c, arca_gravar, carimbo(), anterior, lambda: not gratis or arca_cabe(est, agora, periodo))
+    except Exception as e:  # noqa: BLE001
+        diario("ARCA_FALHOU", erro=f"{type(e).__name__}: {str(e)[:300]}")
+        try:
+            est.update(falha=f"{type(e).__name__}: {str(e)[:200]}", motivo=None)
+            mem_gravar(ARCA_ESTADO, est)
+        except Exception:  # noqa: BLE001
+            pass
+        return []
+    saida = []
+    if r == "igual":
+        est.update(ultima_ok=agora, motivo=None, falha=None)
+        diario("ARCA_IGUAL", ultima=ultima)
+    elif r == "verba":
+        est.update(motivo="verba", falha=None)
+        diario("ARCA_ADIADA", motivo="tráfego do plano grátis")
+    else:
+        lidos = (est.get("lidos_periodo", 0) if est.get("periodo") == periodo[0] else 0) + r["bytes"]
+        est.update(ultima_ok=agora, ultima=r["carimbo"], bytes=r["bytes"], esquema=r["esquema"], impressao=r["impressao"],
+                   periodo=periodo[0], lidos_periodo=lidos, motivo=None, falha=None)
+        mb = sum(p["bytes"] for t in r["tabelas"] for p in t["partes"]) / 1e6
+        saida.append(f"cópia dos dados guardada fora do Neon ({len(r['tabelas'])} tabelas, {mb:.1f} MB)")
+        diario("ARCA_COPIA", carimbo=r["carimbo"], tabelas=len(r["tabelas"]), bytes=r["bytes"])
+    try:
+        mem_gravar(ARCA_ESTADO, est)
+        if n := arca_limpar(agora):
+            diario("ARCA_LIMPOU", copias=n)
+    except Exception as e:  # noqa: BLE001
+        diario("ARCA_ESTADO_FALHOU", erro=f"{type(e).__name__}: {str(e)[:200]}")
+    return saida
 
 
 def branch_padrao():
@@ -277,16 +783,39 @@ def http_forma(caminho, metodo="GET", corpo=None, timeout=25):
             return e.code, {}
 
 
-def forma_completo_agora():
-    """Ronda leve na Central da Forma (01/12): /saude/pronto faz SELECT 1 e /saude/integracoes chama o Omie/Monday a
-    cada ronda (~4,6 min < os 5 min que o Neon espera para dormir) — o banco do cliente nunca dormia. A marca só é
-    gravada depois de um completo VERDE: integração vermelha continua sendo examinada a cada ronda."""
+def completo_agora():
+    """Exame completo agora? (a regra é a função pura `deve_examinar_completo`). Ronda leve (01/12): /saude/pronto faz
+    SELECT 1 e /saude/integracoes chama o Omie/Monday — feitos a cada ronda, o banco do cliente nunca dormia.
+    ERRO REAL (03/12): a hora do último completo só era gravada depois de um completo VERDE. Casa esperando alguém
+    (chave do Omie vencida, banco perto do limite) fazia o completo a cada 5 min ATÉ alguém resolver: banco acordado
+    24 h/dia e, no plano grátis, o próprio aviso de "plano acabando" acabava com o plano em ~3 dias. Agora o completo
+    que termina esperando alguém também grava a hora e o que viu: a ronda leve repete o mesmo aviso sem tocar o banco
+    (nunca um verde falso); completo de novo de hora em hora, de carona quando alguém usa o sistema (quem conserta a
+    chave usa o sistema) ou já, quando a cabine pede "Verificar agora" ou chega comando manual. Provado no mês
+    simulado com estas mesmas funções (prova_pendente.py)."""
     marca, _ = mem_ler(f"estado/{CLIENTE}.json")
+    pend, _ = mem_ler(PENDENTE_OBJ)
+    verde, quando = (marca or {}).get("ultimo_completo"), (pend or {}).get("quando")
+    vale = quando is not None and (verde is None or quando > verde)
+    PENDENTE.update(pend["pendente"] if vale else {"vermelhos": [], "avisos": []})
+    if FORCAR["completo"]:
+        return True
     try:
-        estados = [e.get("current_state") for e in np("/endpoints").get("endpoints", [])]
+        eps = np("/endpoints").get("endpoints", [])
     except Exception:  # noqa: BLE001 — sem saber se dorme: completo (falha fechada)
-        estados = []
-    return deve_examinar_completo(estados, (marca or {}).get("ultimo_completo"), time.time())
+        eps = []
+    ultimo = quando if vale else verde
+    if vale:
+        return deve_examinar_completo(eps, ultimo, time.time(), PENDENTE_A_CADA, ACORDADO_PENDENTE)
+    return deve_examinar_completo(eps, ultimo, time.time())
+
+
+def pedido_de_completo():
+    """A cabine pediu "Verificar agora" (deixa `pedido/…` na caixa antes de disparar a ronda): consome e diz sim."""
+    nomes = [n for n, _ in G.listar(CAIXA, "pedido/", 50)] if CAIXA else []
+    for n in nomes:
+        G.apagar(CAIXA, n)
+    return bool(nomes)
 
 
 def examinar_forma():
@@ -294,9 +823,9 @@ def examinar_forma():
         return {"servico", "container", "versao", "vigia"}
     if not any(tentar(lambda: http_forma("/saude/vivo")[0] == 200, 1) for _ in range(2)):
         return {"container", "versao", "vigia"}
-    if not forma_completo_agora():  # banco dormindo + último completo VERDE recente: não acorda o banco nem o Omie
+    if not completo_agora():  # banco dormindo + último completo recente: não acorda o banco nem o Omie
         LEVE["modo"] = "leve"
-        return set()
+        return set(PENDENTE["vermelhos"])  # esperando alguém: repete o que o último completo viu (nunca verde falso)
     LEVE["modo"] = "completo"
     st, pronto = tentar(lambda: http_forma("/saude/pronto"), 2) or (0, {})
     if st != 200:
@@ -314,7 +843,7 @@ def examinar_forma():
     for nome in INT.soltar(lista):  # alguém consertou: solta sozinho
         http_forma("/saude/remedio", "POST", {"integracao": nome, "acao": "SOLTAR"})
         diario("SOLTOU", integracao=nome)
-    return INT.exames(lista) | exame_ostium() | exame_capacidade() | exame_gasto()
+    return INT.exames(lista) | exame_ostium() | exame_capacidade() | exame_gasto() | exame_copia()
 
 
 # ───────── Ostium: a porta pública do webhook (só existe se abrir_ostium.py guardou o modelo dela) ─────────
@@ -365,34 +894,52 @@ def remedio_api(acao, acoes):
 
 
 # ───────── ronda leve: não acordar o banco à toa ─────────
-COMPLETO_A_CADA = int(os.environ.get("COMPLETO_A_CADA_S", "10800"))  # parado: completo no mínimo a cada 3 h
-# (01/12) o pulso de hora em hora já acorda o banco; acordado, o exame completo sai de graça na ronda seguinte
-# (o banco fica 5 min acordado e a ronda é a cada 5 min). Os 3 h são só a rede de segurança.
+ACORDADO_FRESCO = 60  # s: alguém (não o Medicus) usou o banco agora há pouco → o exame vai de carona
+ACORDADO_A_CADA = 900  # s: com o banco em uso, exame completo no máximo a cada 15 min
+ACORDADO_PENDENTE = 300  # s: idem, com aviso pendente — quem conserta usando o sistema vê o verde em minutos
+COMPLETO_A_CADA = int(os.environ.get("COMPLETO_A_CADA_S", "10800"))  # rede de segurança: completo a cada 3 h
+# ERRO REAL (03/12, Neon da casa 'ensaio'): a regra antiga era "acordado → completo (acordado já custa)". Mas cada
+# consulta reinicia o relógio de 5 min do Neon: o exame mantinha o banco acordado para a ronda seguinte, que via
+# "acordado" e examinava de novo — 55 h seguidas acordado, ~176 CU-h/mês (o plano grátis tem 100: banco suspenso no
+# dia ~17). Agora o Medicus NUNCA é a razão de o banco ficar acordado: só vai de carona em uso de OUTRO (pessoa ou
+# pulso, há ≤ 60 s) e no máximo a cada 15 min. Provado no mês simulado (simular_banco.py) com esta mesma função.
 LEVE = {"modo": "completo"}
+PENDENTE_A_CADA = 3600  # s: casa esperando alguém (cliente, provedor, equipe): completo no máximo de hora em hora
+PENDENTE_OBJ = f"estado/{CLIENTE}-pendente.json"  # o último completo que terminou esperando alguém: hora + o que viu
+PENDENTE = {"vermelhos": [], "avisos": []}
+FORCAR = {"completo": False}  # "Verificar agora" da cabine ou comando manual nesta ronda
 
 
-def deve_examinar_completo(estados_endpoint, ultimo_completo, agora, intervalo=COMPLETO_A_CADA):
-    """Banco DORMINDO = ninguém usou e nada mudou nele (banco desligado não recebe escrita, nem de ataque):
-    a ronda olha só a Central, sem acordá-lo. Exceções: estado desconhecido/acordado → completo (acordado já
-    custa); completo vencido → completo (pega pane do provedor). Função pura: provada pela tabela inteira."""
-    if not estados_endpoint or any(e != "idle" for e in estados_endpoint):
+def _idade_s(quando, agora):
+    """Segundos desde `last_active` do Neon (ISO 8601). Ilegível = 0 (trata como uso agora: falha fechada)."""
+    try:
+        return agora - dt.datetime.fromisoformat(str(quando).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0
+
+
+def deve_examinar_completo(endpoints, ultimo_completo, agora, intervalo=COMPLETO_A_CADA, em_uso=ACORDADO_A_CADA):
+    """Função pura (prova_ronda_leve.py + simular_banco.py). endpoints = computadores do banco, como o Neon devolve.
+    Completo quando: não sei o estado (falha fechada) · nunca examinou / passou da rede de 3 h · o banco está em uso
+    por OUTRO agora (last_active ≤ 60 s) e o último completo tem ≥ `em_uso` (15 min; 5 com aviso pendente). Fora disso, só a Central (não toca o banco):
+    o próprio exame, 5 min depois, nunca parece "uso fresco" — o laço que mantinha o banco acordado não fecha mais."""
+    if not endpoints or not all(isinstance(e, dict) for e in endpoints):
         return True
-    return ultimo_completo is None or agora - ultimo_completo >= intervalo
+    if ultimo_completo is None or agora - ultimo_completo >= intervalo:
+        return True
+    acordados = [e for e in endpoints if e.get("current_state") != "idle"]
+    if not acordados or agora - ultimo_completo < em_uso:
+        return False
+    return any(_idade_s(e.get("last_active"), agora) <= ACORDADO_FRESCO for e in acordados)
 
 
 def examinar_sql():
-    marca, _ = mem_ler(f"estado/{CLIENTE}.json")
-    try:
-        estados = [e.get("current_state") for e in np("/endpoints").get("endpoints", [])]
-    except Exception:  # noqa: BLE001 — sem saber, examina tudo (falha fechada)
-        estados = []
-    ultimo = (marca or {}).get("ultimo_completo")
-    if not deve_examinar_completo(estados, ultimo, time.time()):
+    if not completo_agora():
         LEVE["modo"] = "leve"
         if G.servico(SERVICO) is None:
             return {"servico", "container", "versao", "vigia"}
         vivo = any(tentar(lambda: http("/saude/vivo")[0] == 200, 1) for _ in range(2))
-        return set() if vivo else {"container", "versao", "vigia"}
+        return set(PENDENTE["vermelhos"]) if vivo else {"container", "versao", "vigia"}
     LEVE["modo"] = "completo"
     return examinar_sql_completo()
 
@@ -433,7 +980,107 @@ def examinar_sql_completo():
         v |= {"versao", "vigia"}
     elif not busca:
         v.add("vigia")
-    return v | exame_capacidade() | exame_gasto()
+    return v | exame_capacidade() | exame_gasto() | exame_copia()
+
+
+# ───────── papel do app: só o que a casa concedeu (03/12) ─────────
+# Papel criado pela API do Neon nasce em neon_superuser: lê e escreve tudo (até o acta só-acrescenta), passa por cima de
+# RLS, cria papéis, replica o banco — e o dono do banco nem consegue trocar a senha dele (o TROCAR_SENHA falhava).
+# Papel criado por SQL pelo dono nasce sem nada e recebe só os GRANTs da casa (medido na 'ensaio' em 03/12).
+_PODER = ("SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls OR rolreplication OR EXISTS "
+          "(SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid) FROM pg_roles r WHERE rolname = %s")
+_ACESSOS = """
+SELECT CASE c.relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, c.oid::regclass::text, a.privilege_type
+  FROM pg_class c, aclexplode(c.relacl) a WHERE a.grantee = %(u)s::regrole AND c.relowner <> %(u)s::regrole
+UNION ALL SELECT 'SCHEMA', quote_ident(n.nspname), a.privilege_type FROM pg_namespace n, aclexplode(n.nspacl) a
+  WHERE a.grantee = %(u)s::regrole AND n.nspowner <> %(u)s::regrole
+UNION ALL SELECT 'DATABASE', quote_ident(d.datname), a.privilege_type FROM pg_database d, aclexplode(d.datacl) a
+  WHERE a.grantee = %(u)s::regrole AND d.datname = current_database()"""
+# o que prende o papel velho, fora os GRANTs que _ACESSOS copia. Antes da troca só pode haver posse neste banco (o
+# REASSIGN leva); depois do REASSIGN, nada — senão a API do Neon apagaria junto
+_RESTOS = """
+SELECT d.classid::regclass::text, d.objsubid, d.deptype,
+       d.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) FROM pg_shdepend d
+ WHERE d.refclassid = 'pg_authid'::regclass AND d.refobjid = %(u)s::regrole AND NOT (d.deptype = 'a' AND d.objsubid = 0 AND (
+       (d.classid IN ('pg_class'::regclass, 'pg_namespace'::regclass)
+        AND d.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()))
+    OR (d.classid = 'pg_database'::regclass AND d.objid = (SELECT oid FROM pg_database WHERE datname = current_database()))))"""
+
+PAPEL_TRAVA_MS = 5000  # espera máxima por trava no REASSIGN (a Central não fica atrás dele mais que isso)
+
+
+def papel_poderoso(c, nome):
+    """None = não existe; True = pode mais que os GRANTs (superusuário, cria papel/banco, passa RLS, replica, ou é
+    membro de outro papel); False = papel mínimo."""
+    r = c.execute(_PODER, (nome,)).fetchone()
+    return None if r is None else r[0]
+
+
+def papel_minimo(c, app, conectar, apagar_papel):
+    """Deixa o papel do app (usuário e senha do cofre, em `app`) só com o que a casa concedeu. c = dono do banco.
+    Casa nova: cria. Papel da API: papel novo por SQL → mesmos GRANTs → o app passa a ele tudo o que é seu → confere que
+    não sobrou nada → a API apaga o velho → o novo ganha o nome e a senha do velho (a Central entra com o mesmo cofre).
+    Parou no meio: a próxima chamada termina. None = já estava mínimo."""
+    u, s, ident = app["user"], app["password"], sql.Identifier
+    t = u + "_novo"
+    p = papel_poderoso(c, u)
+    if p is False:
+        assert papel_poderoso(c, t) is None, f"sobrou o papel {t}"
+        return None
+    if p is None and papel_poderoso(c, t) is None:  # casa nova
+        c.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(ident(u), sql.Literal(s)))
+        assert papel_poderoso(c, u) is False, f"{u} nasceu com poder"
+        return "criado"
+    if p:
+        trava = [r for r in c.execute(_RESTOS, {"u": u}) if not (r[2] == "o" and r[3] and r[0] != "pg_default_acl")]
+        assert not trava, f"{u} tem o que a troca não sabe levar: {sorted(set(trava))}"  # antes de mexer em nada
+        if papel_poderoso(c, t) is None:
+            c.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(ident(t), sql.Literal(s)))
+        for tipo, obj, priv in c.execute(_ACESSOS, {"u": u}).fetchall():
+            c.execute(sql.SQL("GRANT {} ON {} {} TO {}").format(sql.SQL(priv), sql.SQL(tipo), sql.SQL(obj), ident(t)))
+        c.execute(sql.SQL("GRANT {} TO {} WITH INHERIT FALSE, SET TRUE").format(ident(t), ident(u)))  # só p/ o REASSIGN
+        with conectar(app) as a:  # a Central com transação aberta: desiste (tenta na outra noite) em vez de fazer fila
+            a.execute(f"SET lock_timeout = {PAPEL_TRAVA_MS}")
+            a.execute(sql.SQL("REASSIGN OWNED BY {} TO {}").format(ident(u), ident(t)))
+        c.execute(sql.SQL("REVOKE CREATE ON SCHEMA public FROM {}").format(ident(u)))  # nada nasce do velho até a API apagar
+        resto = c.execute(_RESTOS, {"u": u}).fetchall()
+        assert not resto, f"{u} ainda é dono de algo depois do REASSIGN: {sorted(set(resto))}"
+        apagar_papel(u)
+    c.execute(sql.SQL("ALTER ROLE {} RENAME TO {}").format(ident(t), ident(u)))
+    c.execute(sql.SQL("ALTER ROLE {} PASSWORD {}").format(ident(u), sql.Literal(s)))  # senha md5 some no RENAME
+    assert papel_poderoso(c, u) is False, f"{u} ficou com poder"
+    return "reduzido"
+
+
+def conectar_app(info):
+    return psycopg.connect(**info, autocommit=True, connect_timeout=10)
+
+
+def apagar_papel_api(nome):
+    esperar_ops(np(f"/branches/{branch_padrao()['id']}/roles/{nome}", "DELETE").get("operations", []))
+
+
+def papel_ronda(desfecho, agora=None):
+    """Casa de antes de 03/12 (papel da API): troca sozinha, de madrugada e com a casa verde. Troca parada no meio (velho
+    apagado, novo sem o nome: a Central não entra, a casa nunca fica verde) termina na ronda seguinte, a qualquer hora.
+    Nunca derruba a ronda."""
+    noite = dt.datetime.fromtimestamp(agora or time.time(), FUSO_SP).hour < 6
+    if desfecho == "RESOLVIDO" and not noite:  # de dia, casa verde: nem consulta
+        return []
+    try:
+        app = psycopg.conninfo.conninfo_to_dict(G.segredo(f"{CLIENTE}-db"))
+        with adm() as c:
+            meio = papel_poderoso(c, app["user"]) is None and papel_poderoso(c, app["user"] + "_novo") is not None
+            if not (meio or desfecho == "RESOLVIDO"):
+                return []
+            r = papel_minimo(c, app, conectar_app, apagar_papel_api)
+    except Exception as e:  # noqa: BLE001
+        diario("PAPEL_FALHOU", erro=f"{type(e).__name__}: {str(e)[:300]}")
+        return []
+    if not r:
+        return []
+    diario("PAPEL_MINIMO", como=r)
+    return ["papel do app reduzido ao mínimo: só os acessos da casa (antes podia tudo no banco)"]
 
 
 # ───────── remédios ─────────
@@ -469,9 +1116,15 @@ def trocar_senha(acoes):
     nova = secrets.token_urlsafe(24)  # nasce aqui dentro e só vai para o cofre do cliente
     info = psycopg.conninfo.conninfo_to_dict(G.segredo("neon-admin")) | {
         "dbname": DB, "user": PAPEL, "password": nova, "sslmode": "require"}
+    velha = G.segredo(f"{CLIENTE}-db")
     G.segredo_novo(f"{CLIENTE}-db", psycopg.conninfo.make_conninfo(**info))  # cofre primeiro
-    with adm() as c:
-        c.execute(sql.SQL("ALTER ROLE {} PASSWORD {}").format(sql.Identifier(PAPEL), sql.Literal(nova)))
+    try:
+        with adm() as c:
+            c.execute(sql.SQL("ALTER ROLE {} PASSWORD {}").format(sql.Identifier(PAPEL), sql.Literal(nova)))
+    except Exception:
+        if not tentar(lambda: conectar_app(info).close() or True, 2):  # o banco não trocou: o cofre volta a dizer a verdade
+            G.segredo_novo(f"{CLIENTE}-db", velha)
+        raise
     G.implantar(SERVICO, modelo(), {"REINICIO": carimbo()})  # o container só lê o segredo ao nascer
     acoes += ["TROCAR_SENHA", "PUBLICOU_SEGREDO"]
     diario("TROCAR_SENHA")
@@ -538,10 +1191,14 @@ def consertar(max_passos=8):
                 marcar_verde()
             return d, acoes
         if d in politica.TERMINAIS:
-            if d == "SEGURAR":  # formato novo: pausa SÓ a integração afetada (a fila guarda tudo) e chama gente
-                remedio_api("SEGURAR", acoes)
-            acoes += INT.avisos(ULTIMAS_INTEGRACOES) if TIPO == "forma" else []
-            return d, acoes
+            if LEVE["modo"] == "completo":
+                if d == "SEGURAR":  # formato novo: pausa SÓ a integração afetada (a fila guarda tudo) e chama gente
+                    remedio_api("SEGURAR", acoes)
+                avisos = INT.avisos(ULTIMAS_INTEGRACOES) if TIPO == "forma" else []
+                mem_gravar(PENDENTE_OBJ, {"quando": time.time(), "pendente": {"vermelhos": sorted(v), "avisos": avisos}})
+            else:  # ronda leve: o mesmo aviso do último completo, sem tocar o banco
+                avisos = PENDENTE["avisos"]
+            return d, acoes + avisos
         try:
             if REMEDIOS[d](acoes) == "ESPECIALISTA":
                 return "ESPECIALISTA", acoes
@@ -563,7 +1220,10 @@ CAIXA = os.environ.get("CAIXA", "")  # caixa de entrada: o operador só DEPOSITA
 def processar_caixa(limite=5):
     """Comandos depositados pela cabine. Cada um é conferido pelo porteiro e apagado depois, aceito ou não."""
     feitos = []
-    for nome, tamanho in G.listar(CAIXA, "cmd/", limite) if CAIXA else []:
+    pedidos = G.listar(CAIXA, "cmd/", limite) if CAIXA else []
+    if pedidos:  # comando manual decide com exame completo, nunca com o aviso que a ronda leve repete
+        FORCAR["completo"] = True
+    for nome, tamanho in pedidos:
         try:
             dados, _ = G.ler(CAIXA, nome)
             assert tamanho <= 8192, "grande demais"
@@ -931,6 +1591,7 @@ def preparar():
     sql, _ = G.ler(BUCKET, "config/preparar.sql")
     assert sql, "config/preparar.sql ausente"
     with adm() as c:
+        papel_minimo(c, psycopg.conninfo.conninfo_to_dict(G.segredo(f"{CLIENTE}-db")), conectar_app, apagar_papel_api)
         c.execute(sql.decode())
     import veredito as VER
     vers = G.req("GET", f"{G.SM}/projects/{G.PROJETO}/secrets/medico-chave/versions").get("versions", [])
@@ -961,6 +1622,12 @@ if __name__ == "__main__":
             ok = False
         G.criar_se_novo(BUCKET, f"cuidado/autoteste-{sys.argv[2][:32]}.json", json.dumps({"ok": ok, "t": time.time()}).encode())
         sys.exit(0 if ok else 1)
+    if sys.argv[1:2] == ["arca-voltar"] and len(sys.argv) == 3:  # desastre: banco NOVO e VAZIO (só o dono passa argumento)
+        man = json.loads(G.ler(BUCKET, f"{ARCA}{sys.argv[2]}/manifesto.json")[0])
+        with adm() as c, psycopg.connect(G.segredo(f"{CLIENTE}-db"), autocommit=True, connect_timeout=10) as app:
+            linhas = arca_voltar(c, man, lambda o: G.ler(BUCKET, o)[0], {PAPEL: app})
+        print("ARCA_VOLTOU " + json.dumps({"carimbo": sys.argv[2], "tabelas": len(linhas), "linhas": sum(linhas.values())}), flush=True)
+        sys.exit(0)
     if sys.argv[1:] == ["sair"]:  # só o dono passa argumento: o sair.py pede a última limpeza antes de apagar o médico
         print("SAIR " + limpar_rastros(), flush=True)
         sys.exit(0)
@@ -980,10 +1647,13 @@ if __name__ == "__main__":
             desfecho, acoes, manuais = "PULADA", [], []
         else:
             try:
+                FORCAR["completo"] = pedido_de_completo()
                 manuais = processar_caixa()
                 desfecho, acoes = ("DESACOPLADA", []) if desacoplada() else consertar()  # desacoplou agora: não mexe em mais nada
                 if desfecho != "DESACOPLADA" and (c := freio_banco()):  # casa desacoplada é só do cliente: não toca
                     acoes = acoes + [f"freio do banco posto em {len(c)} computador(es) (0,25 a 1 CU)"]
+                if desfecho not in ("DESACOPLADA", "SEM_EXAME") and LEVE["modo"] == "completo":  # banco já acordado
+                    acoes = acoes + papel_ronda(desfecho) + arca_ronda()  # nenhum dos dois derruba a ronda
             except Exception as e:  # noqa: BLE001 — sempre deixa um RESULTADO no registro
                 diario("ERRO", erro=f"{type(e).__name__}: {str(e)[:300]}")
                 desfecho, acoes, manuais = "ESPECIALISTA", [], locals().get("manuais", [])

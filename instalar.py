@@ -48,8 +48,45 @@ def g(*a, projeto=None, entrada=None, checar=True, js=False, tentativas=1, pausa
         if i < tentativas - 1:
             time.sleep(pausa)  # permissão ou API recém-ligada leva um tempo para valer
     if checar and r.returncode:
-        falha(f"o Google recusou: gcloud {' '.join(a[:3])}", r.stderr.strip()[-500:])
+        o_que, como = traduzir(r.stderr)
+        falha(o_que or f"o Google recusou: gcloud {' '.join(a[:3])}",
+              (f"{como}\n   " if como else "") + "o Google disse: " + r.stderr.strip()[-400:])
     return json.loads(r.stdout or "null") if js else r
+
+
+def traduzir(stderr):
+    """Função pura (prova_casa.py). O erro do Google em português e o que fazer. ("", "") = desconhecido (vai cru).
+    Cada linha vem de um tropeço real ou documentado de conta de empresa: com 100 clientes, cada erro cru vira um
+    chamado; traduzido, o cliente (ou o administrador dele) resolve sozinho."""
+    s, b = stderr, stderr.lower()
+    c = re.search(r"constraints/([a-z][\w.]+)", s, re.I)
+    if c and "permission" not in b:
+        return (f"uma regra da sua empresa barrou este passo ({c.group(1)})",
+                "quem resolve é o administrador do Google da empresa: uma exceção SÓ neste projeto. Rode o "
+                "instalador de novo: ele mostra as linhas exatas para o administrador (mande este print para a IMCORPTEC)")
+    if "billing quota" in b:
+        return ("a conta de faturamento chegou ao limite de projetos ligados a ela",
+                "peça mais vagas ao Google (sai em ~1 dia): https://support.google.com/code/contact/billing_quota_increase "
+                "— ou desligue o faturamento de um projeto que não usa mais — e rode de novo")
+    if re.search(r"project[s]? quota|quota[^.\n]{0,40}project|project_quota", b):
+        return ("a sua conta chegou ao limite de projetos do Google",
+                "apague um projeto parado (console.cloud.google.com/cloud-resource-manager) ou peça mais: "
+                "https://support.google.com/code/contact/project_quota_increase — e rode de novo")
+    if "resourcemanager.projects.create" in b:
+        return ("a sua conta não pode criar projetos nesta empresa",
+                "peça ao administrador do Google da empresa o papel 'Criador de projetos' "
+                "(roles/resourcemanager.projectCreator) — ou que ele mesmo rode o instalador")
+    if re.search(r"reauthentication|refreshing your current auth|no active account|do not currently have an active", b):
+        return ("o login no Google expirou", "rode de novo: o instalador refaz o login ali mesmo")
+    if re.search(r"billing[^.\n]{0,60}(disabled|not enabled|closed|not open)|billing_disabled", b):
+        return ("o faturamento deste projeto está desligado (ou a conta de faturamento foi fechada)",
+                "confira em console.cloud.google.com/billing e rode de novo")
+    if re.search(r"has not been used in project|service_disabled|it is disabled", b):
+        return ("um serviço do Google acabou de ser ligado e ainda não vale", "espere 2 minutos e rode de novo")
+    if "permission" in b and "denied" in b or "does not have permission" in b:
+        return ("a sua conta não tem permissão para este passo",
+                "quem instala precisa ser Proprietário (Owner) do projeto e poder ligar o faturamento")
+    return "", ""
 
 
 def neon(chave, metodo, caminho, corpo=None):
@@ -67,7 +104,11 @@ def neon(chave, metodo, caminho, corpo=None):
                 continue
             if e.code in (401, 403):
                 falha("o Neon não aceitou a chave", "copie a chave inteira de novo (Neon → Account settings → API keys)")
-            falha(f"o Neon respondeu {e.code}", e.read()[:300].decode(errors="replace"))
+            txt = e.read()[:300].decode(errors="replace")
+            if "limit" in txt.lower() and "project" in txt.lower():
+                falha("a sua conta do Neon chegou ao limite de projetos do plano",
+                      f"apague um projeto que não usa no Neon ou suba o plano, e rode de novo. O Neon disse: {txt}")
+            falha(f"o Neon respondeu {e.code}", txt)
         except (urllib.error.URLError, TimeoutError):
             time.sleep(4)
     falha("o Neon não respondeu")
@@ -100,7 +141,8 @@ def cofre_ler(pid, nome):
 
 def cofre_gravar(pid, nome, valor=None):
     if not cofre_existe(pid, nome):
-        g("secrets", "create", nome, "--replication-policy=automatic", projeto=pid, tentativas=3)
+        g("secrets", "create", nome, "--replication-policy=user-managed", f"--locations={REG}", projeto=pid,
+          tentativas=3)  # só em São Paulo: TODO dado da casa fica no Brasil (cofre, banco, mural, imagens)
     if valor is not None:
         g("secrets", "versions", "add", nome, "--data-file=-", projeto=pid, entrada=valor)
 
@@ -220,6 +262,109 @@ def depois_da_recusa(lp, fora, imc):
     return "sem_fora" if fora == "s" and regra_dominio(lp, "n", imc) is None else "admin"
 
 
+SERVICOS = ("run.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com",
+            "secretmanager.googleapis.com", "cloudscheduler.googleapis.com", "iam.googleapis.com",
+            "iamcredentials.googleapis.com", "storage.googleapis.com", "cloudresourcemanager.googleapis.com",
+            "iap.googleapis.com", "billingbudgets.googleapis.com")
+GUARDAM_DADO = {"run.googleapis.com", "storage.googleapis.com", "secretmanager.googleapis.com",
+                "artifactregistry.googleapis.com", "cloudbuild.googleapis.com"}
+# Regras de organização que empresas grandes ligam e que barram a casa no MEIO da instalação (a de domínio tem a
+# sua própria função, porque tem o caminho "seguir só com a equipe"). Conferidas de uma vez, antes de criar nada.
+REGRAS = ("gcp.resourceLocations", "run.allowedIngress", "gcp.restrictServiceUsage", "iam.disableServiceAccountCreation",
+          "gcp.restrictNonCmekServices", "cloudbuild.allowedWorkerPools")
+SP = {"southamerica-east1", "in:southamerica-east1-locations", "in:br-locations", "in:southamerica-locations",
+      "in:southamerica-low-carbon-locations"}  # os grupos do Google que contêm São Paulo (doc "defining-locations")
+LONGE = ("us", "eu", "europe", "asia", "northamerica", "australia", "me", "africa", "ca", "uk", "jp", "kr", "cl", "mx",
+         "southamerica-west1", "global")  # prefixos que com CERTEZA não incluem São Paulo
+
+
+def _valores(lp, chave):
+    return [str(v).removeprefix("is:") for v in (lp.get(chave) or [])]
+
+
+def _longe_de_sp(v):
+    n = v.removeprefix("in:").removesuffix("-locations")
+    return v not in SP and not n.startswith("southamerica-east1") and any(n == p or n.startswith(p + "-") for p in LONGE)
+
+
+def regras_que_barram(pols):
+    """Função pura (prova_casa.py). pols = {restrição: política EFETIVA no projeto, como o gcloud devolve}.
+    Devolve [(restrição, o que barra, a exceção SÓ neste projeto em YAML)]. Só acusa o que é CERTO: valor que não
+    reconheço nunca barra (se barrar de verdade, o erro do Google sai traduzido por traduzir())."""
+    out = []
+
+    def lp(c):
+        return (pols.get(c) or {}).get("listPolicy") or {}
+
+    def lista(c, valores):
+        return f"constraint: constraints/{c}\nlistPolicy:\n  allowedValues:\n" + "".join(f"  - {v}\n" for v in valores)
+
+    def tudo(c):
+        return f"constraint: constraints/{c}\nlistPolicy:\n  allValues: ALLOW\n"
+
+    r = lp("gcp.resourceLocations")
+    perm, neg = _valores(r, "allowedValues"), _valores(r, "deniedValues")
+    if r.get("allValues") == "DENY" or set(neg) & SP or (perm and all(_longe_de_sp(v) for v in perm)):
+        out.append(("gcp.resourceLocations", "a empresa só deixa criar recursos fora de São Paulo (a casa fica em São Paulo, "
+                    "pela LGPD)", lista("gcp.resourceLocations", ["in:southamerica-east1-locations"])))
+    r = lp("run.allowedIngress")
+    perm, neg = _valores(r, "allowedValues"), _valores(r, "deniedValues")
+    if r.get("allValues") == "DENY" or "all" in neg or (perm and "all" not in perm):
+        out.append(("run.allowedIngress", "a empresa não deixa a Central receber acesso direto (ela fica atrás do porteiro "
+                    "do Google, que confere quem entra)", lista("run.allowedIngress", ["all"])))
+    r = lp("gcp.restrictServiceUsage")
+    perm, neg = _valores(r, "allowedValues"), _valores(r, "deniedValues")
+    falta = sorted(s for s in SERVICOS if s in neg or (perm and s not in perm) or r.get("allValues") == "DENY")
+    if falta:
+        out.append(("gcp.restrictServiceUsage", "a empresa bloqueia serviços do Google que a casa usa: " + ", ".join(falta),
+                    lista("gcp.restrictServiceUsage", SERVICOS)))
+    if ((pols.get("iam.disableServiceAccountCreation") or {}).get("booleanPolicy") or {}).get("enforced"):
+        out.append(("iam.disableServiceAccountCreation", "a empresa não deixa criar as 2 contas de serviço da casa (o "
+                    "cuidado e a agenda)", "constraint: constraints/iam.disableServiceAccountCreation\nbooleanPolicy:\n"
+                    "  enforced: false\n"))
+    r = lp("gcp.restrictNonCmekServices")
+    if r.get("allValues") == "DENY" or set(_valores(r, "deniedValues")) & GUARDAM_DADO:
+        out.append(("gcp.restrictNonCmekServices", "a empresa exige chave de criptografia própria (CMEK); a casa usa a "
+                    "criptografia do Google (AES-256, sempre ligada)", tudo("gcp.restrictNonCmekServices")))
+    r = lp("cloudbuild.allowedWorkerPools")
+    if r.get("allValues") == "DENY" or _valores(r, "allowedValues"):
+        out.append(("cloudbuild.allowedWorkerPools", "a empresa só deixa montar programas em máquinas próprias dela",
+                    tudo("cloudbuild.allowedWorkerPools")))
+    return out
+
+
+def conferir_regras(pid):
+    """ANTES de ligar os serviços e de criar qualquer coisa: lê as regras da empresa e, se alguma barra, diz TODAS de
+    uma vez (nada de parar no passo 5, depois no 7...). Quem administra a organização libera aqui mesmo com 1 Enter;
+    quem não administra recebe as linhas exatas para o administrador. Regra ilegível = segue (não inventa bloqueio)."""
+    pols = {}
+    for c in REGRAS:
+        p = g("resource-manager", "org-policies", "describe", c, "--effective", projeto=pid, js=True, checar=False)
+        if isinstance(p, dict):
+            pols[c] = p
+    barra = regras_que_barram(pols)
+    if not barra:
+        print("   regras da empresa: nada barra a casa")
+        return
+    print("\n   Regras da sua empresa que barram a casa (a exceção vale SÓ neste projeto; o resto fica como está):"
+          + "".join(f"\n     • {o}" for _, o, _ in barra))
+    org = org_do_projeto(pid)
+    if oferecer_liberar(org, "   Você ADMINISTRA a organização do Google."):
+        ruins = [c for c, _, y in barra if aplicar_regra(pid, y, tentativas=6).returncode]  # papel novo: até ~2 min
+        if not ruins:
+            print("   regras da empresa: exceções abertas SÓ neste projeto")
+            return
+        barra = [b for b in barra if b[0] in ruins]
+    linhas ="".join(f"   printf '{y.replace(chr(10), chr(92) + 'n')}' > r{n}.yaml && gcloud resource-manager org-policies "
+                     f"set-policy r{n}.yaml --project={pid}\n" for n, (_, _, y) in enumerate(barra, 1))
+    falha(f"{len(barra)} regra(s) da sua empresa barram a casa — só o administrador do Google da empresa libera",
+          "Quem resolve: o super-administrador do Google Workspace (quem entra em admin.google.com). Ele abre\n"
+          "   shell.cloud.google.com com a conta DELE e roda, uma vez:\n"
+          f"   gcloud organizations add-iam-policy-binding {org or 'ID_DA_ORGANIZACAO'} "
+          "--member=user:$(gcloud config get account) --role=roles/orgpolicy.policyAdmin\n" + linhas
+          + "   (a 1ª dá a ele o direito de mexer nas regras; as outras abrem a exceção SÓ neste projeto)")
+
+
 def org_do_projeto(pid):
     anc = g("projects", "get-ancestors", pid, js=True, checar=False)
     return next((a["id"] for a in (anc if isinstance(anc, list) else []) if a.get("type") == "organization"), "")
@@ -248,6 +393,23 @@ def aplicar_regra(pid, texto, tentativas=1):
         arq.unlink()
 
 
+def oferecer_liberar(org, explica):
+    """Quem instala ADMINISTRA a organização? Oferece liberar aqui mesmo (Enter = 1) e, se ele escolher, dá a ele o
+    papel que falta — nem o super-administrador vem com ele. True = pode aplicar a exceção agora."""
+    if not (org and pode_dar_papel(org)):
+        return False
+    print(explica + """
+     1. Liberar agora   ← recomendado: dá a você o papel "Administrador de políticas da organização"
+                          e abre a exceção SÓ neste projeto (o resto da empresa continua como está)
+     2. Parar aqui""")
+    if perguntar("   Escolha 1 ou 2 (Enter = 1): ", padrao="1", valida=lambda v: v in ("1", "2")) != "1":
+        return False
+    conta = g("config", "get", "account").stdout.strip()
+    g("organizations", "add-iam-policy-binding", org, f"--member=user:{conta}",
+      "--role=roles/orgpolicy.policyAdmin", "--condition=None", tentativas=3)
+    return True
+
+
 def abrir_para_imcorptec(pid, fora):
     """Roda ANTES de qualquer permissão à IMCORPTEC (fábrica, cabine, e-mail): numa empresa com a regra de domínio,
     sem isto a instalação pararia no meio (a regra barra também as contas de serviço de fora).
@@ -268,23 +430,13 @@ def abrir_para_imcorptec(pid, fora):
         return fora
     motivo = motivo_curto(r.stderr)
     org = org_do_projeto(pid)
-    if org and pode_dar_papel(org):
-        # quem instala é o administrador: nem ele vem com o direito de mexer na regra, mas pode dá-lo a si mesmo.
-        # Antes, o instalador parava e mandava ELE rodar 2 comandos que dava para rodar aqui (ensaio2, 03/12).
-        print("""
-   A regra "só e-mails do nosso domínio" barra esta casa, e você ADMINISTRA a organização do Google.
-     1. Liberar agora   ← recomendado: dá a você o papel "Administrador de políticas da organização"
-                          e abre a exceção SÓ neste projeto (o resto da empresa continua como está)
-     2. Parar aqui""")
-        if perguntar("   Escolha 1 ou 2 (Enter = 1): ", padrao="1", valida=lambda v: v in ("1", "2")) == "1":
-            conta = g("config", "get", "account").stdout.strip()
-            g("organizations", "add-iam-policy-binding", org, f"--member=user:{conta}",
-              "--role=roles/orgpolicy.policyAdmin", "--condition=None", tentativas=3)
-            r = aplicar_regra(pid, texto, tentativas=6)  # papel novo leva até ~2 min para valer
-            if r.returncode == 0:
-                print("   regra de domínio: exceção aberta SÓ neste projeto")
-                return fora
-            motivo = motivo_curto(r.stderr)
+    # quem instala é o administrador: antes o instalador parava e mandava ELE rodar 2 comandos (ensaio2, 03/12)
+    if oferecer_liberar(org, '\n   A regra "só e-mails do nosso domínio" barra esta casa, e você ADMINISTRA a organização.'):
+        r = aplicar_regra(pid, texto, tentativas=6)  # papel novo leva até ~2 min para valer
+        if r.returncode == 0:
+            print("   regra de domínio: exceção aberta SÓ neste projeto")
+            return fora
+        motivo = motivo_curto(r.stderr)
     if depois_da_recusa(lp, fora, IMC["cliente_google"]) == "sem_fora":
         # escolha numerada, recomendada no Enter: "seguir? [s/n]" foi lido ao contrário no ensaio2 (03/12)
         print(f"""
@@ -458,10 +610,9 @@ def main():
     print(f"   ok: {pid}")
 
     passo(2, "ligando os serviços do Google (pode levar 1–2 min)")
-    g("services", "enable", "run.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com",
-      "secretmanager.googleapis.com", "cloudscheduler.googleapis.com", "iam.googleapis.com",
-      "iamcredentials.googleapis.com", "storage.googleapis.com", "cloudresourcemanager.googleapis.com",
-      "iap.googleapis.com", "billingbudgets.googleapis.com", projeto=pid, tentativas=3)
+    g("services", "enable", "cloudresourcemanager.googleapis.com", projeto=pid, tentativas=3)  # para ler as regras
+    conferir_regras(pid)  # ANTES de ligar o resto e de criar qualquer coisa: o que barra, tudo de uma vez
+    g("services", "enable", *SERVICOS, projeto=pid, tentativas=3)
     num = g("projects", "describe", pid, js=True)["projectNumber"]
     identidade_porteiro(num)
     fora = est["fora"] = abrir_para_imcorptec(pid, fora)
@@ -477,10 +628,9 @@ def main():
                           valida=lambda v: len(v) > 20)
         neon(chave, "GET", "/projects?limit=1&org_id=" + urllib.parse.quote(_org(chave)))
         cofre_gravar(pid, "neon-api", chave)
-    org = _org(chave)
-    if not est.get("neon"):
+    if not est.get("neon"):  # a organização só importa ao criar: rodar de novo não pergunta de novo
         r = neon(chave, "POST", "/projects", {"project": {"name": f"imperium-{nome}", "region_id": "aws-sa-east-1",
-                                                          "pg_version": 17, "org_id": org}})
+                                                          "pg_version": 17, "org_id": _org(chave)}})
         est["neon"], est["ramo"] = r["project"]["id"], r["branch"]["id"]
         est["dono_db"] = r["roles"][0]["name"] if r.get("roles") else "neondb_owner"
         guardar(nome, est)  # antes do cofre: rodar de novo nunca cria um segundo banco
@@ -493,12 +643,9 @@ def main():
     adm = urllib.parse.urlparse(cofre_ler(pid, "neon-admin").strip())
     if f"t_{nome}" not in {d["name"] for d in neon(chave, "GET", base + "/databases")["databases"]}:
         neon(chave, "POST", base + "/databases", {"database": {"name": f"t_{nome}", "owner_name": adm.username}})
-    if not cofre_tem_valor(pid, f"{nome}-db"):
-        papeis = {p["name"] for p in neon(chave, "GET", base + "/roles")["roles"]}
-        if f"app_{nome}" in papeis:
-            senha = neon(chave, "POST", f"{base}/roles/app_{nome}/reset_password")["role"]["password"]
-        else:
-            senha = neon(chave, "POST", base + "/roles", {"role": {"name": f"app_{nome}"}})["role"]["password"]
+    if not cofre_tem_valor(pid, f"{nome}-db"):  # o papel nasce por SQL no preparo, sem poder nenhum (pela API do Neon
+        # nasceria em neon_superuser: lê e escreve tudo, cria papéis, e nem o dono do banco troca a senha dele)
+        senha = secrets.token_urlsafe(32)
         cofre_gravar(pid, f"{nome}-db", f"postgresql://app_{nome}:{urllib.parse.quote(senha, safe='')}@"
                                         f"{adm.hostname}/t_{nome}?sslmode=require")
         del senha
@@ -618,7 +765,9 @@ def main():
         print("   Aparelhos da IMCORPTEC que poderão PEDIR cuidados na sua casa (sempre com digital):")
         for a in IMC["aparelhos"]:
             print(f"     • {a['quem']} — aparelho {a['cid'][:12]}…")
-        ok = perguntar("   Autorizar esses aparelhos? [s/n]: ", valida=lambda v: v.lower() in ("s", "n")).lower() == "s"
+        print("     1. Autorizar   ← recomendado: sem isto a IMCORPTEC só VÊ a casa (não consegue cuidar dela)\n"
+              "     2. Não autorizar agora (dá para autorizar depois, rodando de novo)")
+        ok = perguntar("   Escolha 1 ou 2 (Enter = 1): ", padrao="1", valida=lambda v: v in ("1", "2")) == "1"
         cofre_gravar(pid, "imperium-chaves", json.dumps({
             "rp_id": IMC["rp_id"], "origem": IMC["origem"], "revogadas": [],
             "chaves": {a["cid"]: a["pem"] for a in IMC["aparelhos"]} if ok else {},
@@ -673,11 +822,24 @@ def main():
     print(f"\n{codigo}\n")
 
 
+_ORG = {}
+
+
 def _org(chave):
-    orgs = neon(chave, "GET", "/users/me/organizations").get("organizations", [])
-    if not orgs:
-        falha("não achei sua organização no Neon", "entre no site do Neon uma vez e rode de novo")
-    return orgs[0]["id"]
+    """A organização do Neon onde o banco nasce. Mais de uma (pessoal + empresa)? O cliente escolhe — antes ia a 1ª,
+    calado, e o banco da empresa podia nascer na conta pessoal de alguém. Pergunta uma vez por execução."""
+    if "id" not in _ORG:
+        orgs = neon(chave, "GET", "/users/me/organizations").get("organizations", [])
+        if not orgs:
+            falha("não achei sua organização no Neon", "entre no site do Neon uma vez e rode de novo")
+        if len(orgs) > 1:
+            for n, o in enumerate(orgs, 1):
+                print(f"   {n}. {o.get('name') or o['id']}" + (f"  (plano {o['plan']})" if o.get("plan") else ""))
+            k = perguntar("   Em qual organização do Neon criar o banco da empresa? (número): ",
+                          valida=lambda v: v.isdigit() and 1 <= int(v) <= len(orgs))
+            orgs = [orgs[int(k) - 1]]
+        _ORG["id"] = orgs[0]["id"]
+    return _ORG["id"]
 
 
 if __name__ == "__main__":

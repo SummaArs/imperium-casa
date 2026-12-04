@@ -99,6 +99,28 @@ abre uma exceção **só para esta casa** — o resto da empresa continua como e
   [shell.cloud.google.com](https://shell.cloud.google.com/?show=terminal) com a conta **dele**, cola as 2 linhas
   (uma vez só) e avisa você. Aí rode `python3 instalar.py` de novo.
 
+### Se aparecer "regras da sua empresa barram a casa"
+
+Empresas maiores costumam ter outras regras no Google: **só criar coisas nos EUA**, **sistemas só internos**,
+**serviços bloqueados**, **sem contas de serviço** ou **criptografia com chave própria**. O instalador confere
+**todas antes de criar qualquer coisa** e lista as que barram, **de uma vez**. O caminho é o mesmo de cima: quem
+administra a organização escolhe **1 — Liberar agora**; quem não administra manda as linhas que aparecem para o
+administrador. Cada exceção vale **só para esta casa** e é a menor possível: por exemplo, a de região libera
+**só São Paulo**.
+
+**Onde ficam os seus dados:** no Brasil, em São Paulo: o banco, o cofre de chaves, os programas e o histórico de
+cuidados da casa. A exceção são os registros técnicos automáticos do Google (logs), que seguem o padrão da sua
+organização.
+
+### Se parar com outra mensagem
+
+O instalador traduz o erro do Google e diz o que fazer. Os mais comuns:
+- **"a conta de faturamento chegou ao limite de projetos"**: peça mais vagas ao Google pelo link que ele mostra
+  (sai em cerca de 1 dia).
+- **"a sua conta não pode criar projetos nesta empresa"**: peça ao administrador o papel "Criador de projetos", ou
+  peça a ele que rode o instalador.
+- **"o login no Google expirou"**: rode de novo; ele refaz o login.
+
 ## Passo 5 — Enviar a Tessera (o código de entrega)
 
 No final aparece **✅ DOMUS PRONTA** e um código grande que começa com `IMPERIUM1.` — é a **Tessera**.
