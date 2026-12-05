@@ -1,0 +1,342 @@
+<!doctype html><html lang="pt-br"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
+<title>Sua casa · IMPERIUM</title>
+<style>
+:root{--fundo:#f6f7f9;--cartao:#fff;--texto:#1d2330;--suave:#5b6475;--linha:#e3e6ec;--verde:#127a3d;--azul:#1f4fbf;--azulc:#e9f0ff;--amar:#fff6dd}
+@media (prefers-color-scheme:dark){:root{--fundo:#11141a;--cartao:#1a1f28;--texto:#e8ebf1;--suave:#a3acbd;--linha:#2c3340;--verde:#4fd18a;--azul:#8fb0ff;--azulc:#1d2740;--amar:#2e2814}}
+*{box-sizing:border-box}body{margin:0;font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--fundo);color:var(--texto)}
+main{max-width:860px;margin:0 auto;padding:32px 16px 64px}h1{font-size:28px;line-height:1.25;margin:0 0 8px}
+h2{font-size:21px;margin:0 0 12px}h3{font-size:17px;margin:18px 0 6px}section{background:var(--cartao);border:1px solid var(--linha);border-radius:14px;padding:22px;margin:18px 0}
+.topo{text-align:center;padding:28px 22px}.ok{color:var(--verde)}.suave{color:var(--suave)}small{color:var(--suave)}a{color:var(--azul)}
+nav{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin:14px 0 0}nav a{text-decoration:none;font-size:14px;padding:4px 10px;border:1px solid var(--linha);border-radius:99px}
+.grade{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}.peca{border:1px solid var(--linha);border-radius:12px;padding:14px}
+.peca b{display:block;margin-bottom:2px}code{font-size:13.5px;background:var(--azulc);border-radius:5px;padding:1px 5px;overflow-wrap:anywhere}
+table{width:100%;border-collapse:collapse;font-size:15px}th,td{text-align:left;vertical-align:top;padding:9px 8px;border-bottom:1px solid var(--linha)}th{font-size:14px;color:var(--suave);font-weight:600}
+.sim{color:var(--verde);font-weight:600}.nao{color:#c0392b;font-weight:600}@media (prefers-color-scheme:dark){.nao{color:#ff8a7a}}
+.aviso{background:var(--amar);border-radius:10px;padding:12px 14px}.passos{counter-reset:p;list-style:none;padding:0;margin:0}
+.passos li{counter-increment:p;position:relative;padding:0 0 14px 40px}.passos li:before{content:counter(p);position:absolute;left:0;top:0;width:28px;height:28px;border-radius:50%;background:var(--azulc);color:var(--azul);font-weight:700;display:grid;place-items:center}
+.hora{display:grid;grid-template-columns:150px 1fr;gap:4px 14px;margin:0}.hora dt{font-weight:700;color:var(--azul)}.hora dd{margin:0 0 10px}
+details{border-bottom:1px solid var(--linha);padding:10px 0}summary{cursor:pointer;font-weight:600}details p{margin:8px 0 0}
+.mapa{display:grid;gap:8px}.caixa{flex:1 1 0;border:1px solid var(--linha);border-radius:10px;padding:10px 12px;background:var(--cartao)}
+.caixa b{display:block}.caixa small{display:block}.fora{border-style:dashed}.seta-v{text-align:center;color:var(--suave);font-size:14px}
+.conta{border:1.5px dashed var(--azul);background:var(--azulc);border-radius:14px;padding:12px;display:grid;gap:10px}
+.rotulo{font-weight:700;font-size:13px;letter-spacing:.04em;color:var(--azul)}.fluxo{display:flex;gap:8px;align-items:center}.seta{color:var(--suave)}
+.tabela{overflow-x:auto}.licao{list-style:none;padding:0;margin:0}.licao li{border-bottom:1px solid var(--linha);padding:12px 0}
+.licao label{display:flex;gap:12px;align-items:flex-start;cursor:pointer}.licao input{width:22px;height:22px;margin:2px 0 0;flex:none;accent-color:var(--verde)}
+.licao .porque{display:block;color:var(--suave);font-size:15px;margin-top:2px}.barra{height:10px;border-radius:99px;background:var(--linha);overflow:hidden;margin:6px 0 14px}
+.barra i{display:block;height:100%;width:0;background:var(--verde);transition:width .2s}
+@media (max-width:560px){main{padding:16px 10px 48px}section{padding:16px}.fluxo{flex-direction:column;align-items:stretch}
+.seta{text-align:center;transform:rotate(90deg)}h1{font-size:24px}.hora{grid-template-columns:1fr}
+.tabela table,.tabela tr,.tabela td{display:block}.tabela tr:first-child{display:none}.tabela tr{border-bottom:1px solid var(--linha);padding:8px 0}
+.tabela td{border:0;padding:2px 0}.tabela td:first-child{font-weight:600}.tabela td:nth-child(3){color:var(--suave);font-size:14px}}
+</style>
+<main>
+<section class="topo"><div style="font-size:40px">🏠</div>
+<!--so:espera--><h1><span class="ok">✅</span> Sua casa está pronta</h1>
+<p>Você entrou como <b>{{quem}}</b>.</p>
+<p class="suave">Enquanto a IMCORPTEC constrói o seu sistema, este guia explica, sem esconder nada, o que você acabou de criar,
+como tudo funciona, o que nós podemos e não podemos fazer na sua conta — e a sua <b>lição de casa</b>. Leva uns 15 minutos.</p>
+<p class="suave">Quando o sistema for entregue, este guia continua no mesmo endereço, terminado em <code>/casa</code>, e num link
+na tela <b>Pessoas</b>.</p><!--/so:espera-->
+<!--so:entregue--><h1>Sua casa: como tudo funciona</h1>
+<p>Você entrou como <b>{{quem}}</b>. <a href="/">← Voltar ao sistema</a></p>
+<p class="suave">Este guia explica, sem esconder nada, onde o seu sistema mora, como ele é cuidado, o que a IMCORPTEC pode e
+não pode fazer na sua conta — e a sua <b>lição de casa</b>.</p><!--/so:entregue-->
+<nav><a href="#tutorial">Como funciona</a><a href="#licao">Lição de casa</a><a href="#equipe">Sua equipe</a>
+<a href="#conta">O que é seu</a><a href="#imcorptec">O que a IMCORPTEC pode</a><a href="#copias">Cópias</a>
+<a href="#seguranca">Segurança</a><a href="#custos">Custos</a><a href="#lgpd">LGPD</a><a href="#sair">Sair</a>
+<a href="#duvidas">Dúvidas</a></nav></section>
+
+<section id="tutorial"><h2>1. Tutorial: como a sua casa funciona</h2>
+<p>A sua <b>casa</b> é o lugar onde o seu sistema mora. Ela foi criada <b>na conta da sua empresa</b> no Google (a nuvem)
+e no Neon (o banco de dados) — não na conta da IMCORPTEC. Pense assim: o terreno e a casa são seus; a IMCORPTEC é a
+construtora que monta o seu sistema e a equipe de manutenção que você contratou. A chave da porta fica com você.</p>
+<div class="mapa" role="img" aria-label="A IMCORPTEC fica fora da sua conta e só lê o mural de saúde e deixa pedidos com digital na caixa; dentro da sua conta ficam o porteiro, o sistema, o banco, as cópias, o cofre e o cuidado automático">
+<div class="caixa fora"><b>IMCORPTEC</b><small>fica do lado de fora: lê o mural de saúde e deixa pedidos na caixa, sempre com digital</small></div>
+<div class="seta-v">↓ só pelo mural de saúde e pela caixa de pedidos</div>
+<div class="conta"><div class="rotulo">A SUA CONTA (Google + Neon, em São Paulo)</div>
+<div class="fluxo"><div class="caixa"><b>Porteiro do Google</b><small>confere quem entra</small></div><span class="seta">→</span>
+<div class="caixa"><b>Seu sistema</b><small>as telas da sua equipe</small></div><span class="seta">→</span>
+<div class="caixa"><b>Banco (Neon)</b><small>os seus dados</small></div></div>
+<div class="fluxo"><div class="caixa"><b>Cuidado automático</b><small>confere e conserta a cada 5 min</small></div>
+<div class="caixa"><b>Cópias</b><small>o banco inteiro, todo dia</small></div>
+<div class="caixa"><b>Cofre</b><small>senhas e chaves, trancadas</small></div></div></div></div>
+
+<h3>As peças, uma por uma</h3>
+<div class="grade">
+<div class="peca"><b>Porteiro do Google</b>Antes de qualquer tela, o Google confere a conta de quem chega. Só passa quem está
+autorizado. Não existe senha do sistema: cada pessoa entra com a própria conta Google.</div>
+<div class="peca"><b>Seu sistema</b><!--so:espera-->Hoje é esta página. Quando a IMCORPTEC entregar, o sistema aparece aqui, neste
+mesmo endereço.<!--/so:espera--><!--so:entregue-->As telas que a sua equipe usa no dia a dia.<!--/so:entregue--> Ele pode ser
+atualizado à vontade: os dados não moram nele, e sim no banco.</div>
+<div class="peca"><b>Banco de dados (Neon)</b>Onde ficam os seus dados, em São Paulo. É um PostgreSQL comum, na sua conta: você
+pode exportar quando quiser.</div>
+<div class="peca"><b>Cofre</b>Senhas e chaves ficam trancadas no cofre do Google, na sua conta. A IMCORPTEC não consegue ler o
+cofre.</div>
+<div class="peca"><b>Cuidado automático</b>Um programa nosso, instalado na sua conta, que examina a casa a cada 5 minutos e
+conserta sozinho o que tem conserto conhecido. O que não tiver, chama a nossa equipe na hora.</div>
+<div class="peca"><b>Cópias</b>Uma vez por dia, o banco inteiro é copiado para um depósito da sua conta. Uma vez por mês, a
+cópia é restaurada de verdade num banco de teste, para provar que ela funciona.</div>
+<div class="peca"><b>Mural de saúde</b>Onde o cuidado automático escreve o resultado de cada exame, assinado. É o único lugar
+que a IMCORPTEC lê — e ele diz se está tudo bem, não o que tem nos seus dados.</div>
+<div class="peca"><b>Caixa de pedidos</b>Onde a IMCORPTEC deixa pedidos (por exemplo, "publique a versão nova"). Só vale pedido
+assinado com a digital de alguém da nossa equipe; o resto é recusado e registrado.</div>
+</div>
+
+<h3>Um dia na sua casa</h3>
+<dl class="hora">
+<dt>A cada 5 minutos</dt><dd>O despertador acorda o cuidado automático. Ele confere: o sistema responde? O banco responde? A
+versão no ar é a certa? As integrações estão vivas? E escreve o resultado no mural, assinado.</dd>
+<dt>Se algo está errado</dt><dd>Ele tenta o remédio conhecido — reiniciar, reconstruir, voltar à versão anterior — e só marca
+"tudo bem" depois de conferir que resolveu. Se não resolver, a equipe da IMCORPTEC é chamada na hora.</dd>
+<dt>Trabalho de fundo</dt><dd>A cada hora, e também aos 15, 30 e 45 minutos nos dias úteis das 7h às 19h, o sistema faz o
+trabalho que não depende de alguém clicar (por exemplo, buscar e enviar dados das integrações). No resto do tempo, se
+ninguém está usando, ele dorme — e não gasta.</dd>
+<dt>De madrugada</dt><dd>A cópia do dia: o banco inteiro vai para o depósito da sua conta, em São Paulo.</dd>
+<dt>Uma vez por mês</dt><dd>O ensaio de restauração: a última cópia é colocada num banco descartável, conferida tabela por
+tabela, o tempo é medido, e o banco descartável é apagado.</dd>
+<dt>Todo mês</dt><dd>A IMCORPTEC envia a <b>revisão mensal</b> (um arquivo Word): quanto tempo o sistema ficou no ar, cada
+problema e o que foi feito, as versões publicadas, as cópias e o ensaio de restauração.</dd>
+</dl>
+
+<h3>Quando sai uma versão nova do seu sistema</h3>
+<ol class="passos">
+<li>A IMCORPTEC escreve a mudança no código do seu sistema.</li>
+<li>Um robô de construção (com uma conta só dele) monta a versão nova a partir desse código.</li>
+<li>Um fiscal automático confere se a versão segue as regras; se não seguir, ela não sobe.</li>
+<li>A versão sai com a <b>lista de peças</b> que leva dentro e as falhas de segurança conhecidas de cada peça.</li>
+<li>Alguém da IMCORPTEC aprova a publicação com a <b>digital</b> (Touch ID).</li>
+<li>O cuidado automático publica e confere. Se a versão nova não passar, <b>a casa volta sozinha</b> para a anterior.</li>
+</ol>
+
+<h3>Quando algo dá errado</h3>
+<div class="tabela"><table>
+<tr><th>O que acontece</th><th>O que a casa faz</th></tr>
+<tr><td>O sistema não abre</td><td>Reinicia; se não bastar, reconstrói a partir da versão certa. Se não voltar, chama a equipe.</td></tr>
+<tr><td>Versão nova com defeito</td><td>Volta sozinha para a versão anterior e avisa a equipe.</td></tr>
+<tr><td>Dados estragados</td><td>A IMCORPTEC pode pedir para voltar o banco a uma foto anterior — mas esse pedido <b>só é aceito se o
+próprio cuidado automático estiver vendo o problema</b>. Com os dados bons, ele recusa, mesmo com digital.</td></tr>
+<tr><td>Suspeita de senha do banco vazada</td><td>Troca a senha do banco (mesma regra: só com o problema à vista).</td></tr>
+<tr><td>O Google ou o Neon fora do ar</td><td>O cuidado automático registra e a equipe acompanha; nada é apagado.</td></tr>
+</table></div></section>
+
+<section id="licao"><h2>2. Sua lição de casa</h2>
+<p>São 10 tarefas curtas que só a sua empresa pode fazer. Elas protegem a casa contra os problemas mais comuns — que quase
+nunca são técnicos: conta sem segunda pessoa, cartão vencido, senha fraca.</p>
+<p><b id="feitas">0 de 10 feitas</b></p><div class="barra"><i id="progresso"></i></div>
+<ol class="licao">
+<li><label><input type="checkbox" data-licao="2etapas"><span><b>Ligue a verificação em duas etapas</b> na conta Google
+dona da casa (myaccount.google.com → Segurança).<span class="porque">Por quê: quem tem essa conta manda na casa inteira. Com duas
+etapas, uma senha roubada não basta.</span></span></label></li>
+<li><label><input type="checkbox" data-licao="neon"><span><b>Proteja a conta do Neon</b> (onde mora o banco).<span class="porque">Por
+quê: é a outra chave da casa. Se você entra no Neon com a conta Google, a tarefa 1 já a protege; se entra com e-mail e senha,
+use uma senha longa e só dela.</span></span></label></li>
+<li><label><input type="checkbox" data-licao="segundo"><span><b>Coloque uma segunda pessoa de confiança como Proprietária</b>
+do projeto no Google Cloud (console.cloud.google.com → IAM → Conceder acesso → papel "Proprietário").<span class="porque">Por
+quê: se a única pessoa com acesso sair da empresa ou perder a conta, ninguém mais consegue mexer na casa.</span></span></label></li>
+<li><label><input type="checkbox" data-licao="cartao"><span><b>Confira o cartão da conta de faturamento</b> do Google e quem
+recebe os avisos de cobrança.<span class="porque">Por quê: sem pagamento, o Google desliga a casa e o sistema sai do ar. A
+instalação já criou um alerta de gasto de R$ 60 por mês (avisa em 50%, 90% e 100%, e quando a previsão passar).</span></span></label></li>
+<li><label><input type="checkbox" data-licao="sair"><span><b>Leia uma vez o caminho de saída</b> (seção 10 deste guia).<span class="porque">Por
+quê: é direito seu sair quando quiser, levando tudo. Saber como antes de precisar evita decisão no susto.</span></span></label></li>
+<li><label><input type="checkbox" data-licao="lista"><span><b>Faça a lista de quem vai usar o sistema</b> e com qual perfil
+(Administrador, Operador, Técnico ou Só olha), dentro da quantidade do seu contrato.<span class="porque">Por quê: dar acesso
+só a quem precisa, com o menor perfil que resolve, é a regra número um de segurança.</span></span></label></li>
+<li><label><input type="checkbox" data-licao="contato"><span><b>Diga à IMCORPTEC quem avisar</b> quando algo precisar de
+decisão da sua empresa (nome, e-mail e telefone).<span class="porque">Por quê: o cuidado automático resolve o conhecido
+sozinho; o resto às vezes depende de uma decisão sua, e na hora não dá para procurar quem decide.</span></span></label></li>
+<li><label><input type="checkbox" data-licao="lgpd"><span><b>Confira o aviso de privacidade da sua empresa</b> (seção 9).<span class="porque">Por
+quê: perante a LGPD, a sua empresa decide o que fazer com os dados (é a controladora); a IMCORPTEC só opera o sistema para
+vocês. Peça-nos o registro das operações do seu sistema se precisar.</span></span></label></li>
+<li><label><input type="checkbox" data-licao="ensaio"><span><b>Depois da entrega, ensaie com uma segunda pessoa:</b> dê acesso,
+peça para ela entrar, tire o acesso e devolva.<span class="porque">Por quê: tirar o acesso de quem sai da empresa precisa ser
+coisa de um minuto — e é melhor aprender num dia calmo.</span></span></label></li>
+<li><label><input type="checkbox" data-licao="revisao"><span><b>Todo mês, leia a revisão mensal</b> e responda se algo não
+bater com o que vocês viram.<span class="porque">Por quê: os números da revisão vêm de registros assinados na sua conta; se a
+sua equipe viu diferente, queremos saber.</span></span></label></li>
+</ol>
+<p class="suave" style="font-size:14px">As marcas ficam guardadas só neste navegador. Nada desta lista é enviado a ninguém.</p></section>
+
+<section id="equipe"><h2>3. Sua equipe: como dar acesso (os convites)</h2>
+<!--so:espera--><p>Quando o sistema for entregue, vai aparecer a tela <b>Pessoas</b> no menu. É ali que se dá acesso:</p><!--/so:espera-->
+<!--so:entregue--><p>O acesso se dá na tela <b>Pessoas</b>, no menu do sistema (só Administrador vê essa tela):</p><!--/so:entregue-->
+<ol class="passos">
+<li>Digite o <b>e-mail Google</b> da pessoa e escolha o perfil.</li>
+<li>Clique em <b>Dar acesso</b> e mande para a pessoa o endereço do sistema. Não existe link de convite nem senha nova: ela
+entra com a conta Google dela, neste mesmo endereço.</li>
+<li>Para tirar o acesso, um clique em <b>Tirar acesso</b> — vale na hora. <b>Devolver acesso</b> desfaz.</li>
+</ol>
+<div class="tabela"><table>
+<tr><th>Perfil</th><th>O que pode</th></tr>
+<tr><td><b>Administrador</b></td><td>Tudo, inclusive a tela Pessoas (dar e tirar acesso).</td></tr>
+<tr><td><b>Operador</b></td><td>Usa o sistema no dia a dia: consulta, cria e altera o que o trabalho pede.</td></tr>
+<tr><td><b>Técnico</b></td><td>As telas que o seu sistema reserva a quem configura (por exemplo, integrações).</td></tr>
+<tr><td><b>Só olha</b></td><td>Vê, mas não muda nada.</td></tr>
+</table></div>
+<p class="suave" style="font-size:14px">Cada sistema decide quais telas cada perfil vê; na entrega, mostramos a tabela do seu.</p>
+<details><summary>Quantas pessoas posso colocar?</summary><p>O número do seu <b>contrato</b>. A tela mostra quantas já estão em uso
+(por exemplo, "7 de 10"). Quem instalou a casa é Administrador fixo e conta nesse número.</p></details>
+<details><summary>A pessoa tentou entrar e viu "Seu e-mail ainda não tem acesso"</summary><p>Ela ainda não está em Pessoas, ou
+entrou com outra conta Google. Confira o e-mail exato na tela Pessoas; ela pode clicar em "Entrar com outra conta".</p></details>
+<details><summary>E se a pessoa não tem Gmail?</summary><p>Qualquer e-mail pode virar uma conta Google (em accounts.google.com,
+"usar meu endereço de e-mail atual"). Se a sua empresa usa Google Workspace com regra de domínio, só entram e-mails da empresa —
+a não ser que, na instalação, vocês tenham liberado pessoas de fora.</p></details>
+<details><summary>Alguém da IMCORPTEC pode entrar no sistema?</summary><p>Só se você colocar a pessoa em Pessoas, e o sistema só
+aceita a IMCORPTEC como "Só olha" — mesmo que alguém tente outro perfil. E ela não conta na quantidade do contrato.</p></details>
+<details><summary>Quem foi tirado ainda consegue entrar por algum caminho?</summary><p>Não. Além da tela, o cuidado automático
+confere a cada exame que o porteiro do Google só deixa passar quem está ativo em Pessoas (ou é dono da casa) e tira quem
+sobrar.</p></details></section>
+
+<section id="conta"><h2>4. O que existe na sua conta (nada escondido)</h2>
+<p>Se você abrir o Console do Google ou o Neon, vai ver os itens abaixo. Os nomes técnicos estão exatamente como aparecem lá
+(<code>&lt;nome&gt;</code> é o nome curto da sua casa). Todos são seus e pagos por você.</p>
+<div class="tabela"><table>
+<tr><th>Nome no Google</th><th>O que é</th><th>Onde ver</th></tr>
+<tr><td><code>imperium-&lt;nome&gt;-…</code></td><td>O projeto: a casa inteira</td><td>Seletor de projeto</td></tr>
+<tr><td><code>central-&lt;nome&gt;</code></td><td>O seu sistema<!--so:espera--> (hoje, esta página)<!--/so:espera--></td><td>Cloud Run → Serviços</td></tr>
+<tr><td><code>medicus-&lt;nome&gt;</code></td><td>O cuidado automático (exames, consertos e as cópias do banco)</td><td>Cloud Run → Jobs</td></tr>
+<tr><td><code>vigilia-&lt;nome&gt;</code></td><td>O despertador que chama o cuidado a cada 5 minutos</td><td>Cloud Scheduler</td></tr>
+<tr><td><code>pulsus-&lt;nome&gt;</code>, <code>pulso-&lt;nome&gt;</code>, <code>pulso-hora-&lt;nome&gt;</code></td><td>O trabalho de fundo do sistema e as suas 2 agendas</td><td>Cloud Run → Jobs; Cloud Scheduler</td></tr>
+<tr><td>Contas <code>central-</code>, <code>medicus-</code>, <code>vigilia-</code> e <code>pulsus-&lt;nome&gt;</code></td><td>Contas de robô: cada peça roda com a sua, só com o que precisa</td><td>IAM → Contas de serviço</td></tr>
+<tr><td><code>imperium-&lt;nome&gt;-&lt;nº&gt;</code></td><td>Depósito da configuração do cuidado e das <b>cópias do banco</b></td><td>Cloud Storage</td></tr>
+<tr><td><code>imperium-&lt;nome&gt;-cista-&lt;nº&gt;</code></td><td>A caixa de pedidos (só pedido com digital vale)</td><td>Cloud Storage</td></tr>
+<tr><td><code>imperium-&lt;nome&gt;-tabula-&lt;nº&gt;</code></td><td>O mural de saúde (o que a IMCORPTEC lê)</td><td>Cloud Storage</td></tr>
+<tr><td><code>…_cloudbuild</code> e <code>…-cloudbuild-logs</code></td><td>Criados pelo Google quando a instalação montou os programas</td><td>Cloud Storage</td></tr>
+<tr><td><code>imperium</code></td><td>As versões do sistema e do cuidado</td><td>Artifact Registry</td></tr>
+<tr><td><code>&lt;nome&gt;-db</code>, <code>neon-admin</code>, <code>neon-api</code>, <code>&lt;nome&gt;-vigia</code>, <code>central-chave</code>, <code>medico-chave</code></td><td>Senhas e chaves (do banco, do Neon, do sistema e da assinatura dos exames)</td><td>Secret Manager (cofre)</td></tr>
+<tr><td><code>imperium-chaves</code></td><td>As chaves <b>públicas</b> dos aparelhos da IMCORPTEC que podem pedir cuidados (com digital). Não é senha.</td><td>Secret Manager (cofre)</td></tr>
+<tr><td>Alerta de gasto</td><td>Avisa por e-mail em 50%, 90% e 100% de R$ 60/mês e quando a previsão passar</td><td>Faturamento → Orçamentos</td></tr>
+<tr><td>Projeto no Neon</td><td>O banco de dados, em São Paulo</td><td>console.neon.tech</td></tr>
+</table></div>
+<p class="aviso">Não apague nenhum destes itens sem falar com a IMCORPTEC: o cuidado automático para de funcionar. Para encerrar
+o serviço, use o caminho de saída (seção 10): ele tira só o que é da IMCORPTEC e confere que não sobrou nada.</p></section>
+
+<section id="imcorptec"><h2>5. O que a IMCORPTEC pode — e o que não pode — fazer na sua casa</h2>
+<p>Estes são <b>todos</b> os acessos da IMCORPTEC na sua conta, com o nome exato da permissão no Google. Você confere cada um no
+Console (IAM, e Cloud Storage → Permissões).</p>
+<div class="tabela"><table>
+<tr><th>Quem</th><th>O que pode</th><th>Permissão no Google</th></tr>
+<tr><td>Robô da nossa central</td><td><b>Ler</b> o mural de saúde</td><td><code>storage.objectViewer</code> só no mural</td></tr>
+<tr><td>Robô da nossa central</td><td><b>Deixar pedidos</b> na caixa (só vale com digital)</td><td><code>storage.objectCreator</code> só na caixa</td></tr>
+<tr><td>Robô da nossa central</td><td><b>Acordar</b> o cuidado automático fora do horário</td><td><code>run.jobsExecutor</code> só no cuidado</td></tr>
+<tr><td>Robô de construção</td><td><b>Enviar</b> versões novas para o depósito de versões (publicar exige digital)</td><td><code>artifactregistry.writer</code></td></tr>
+<tr><td>A pessoa da IMCORPTEC que acompanha a casa (o e-mail informado na instalação)</td><td><b>Ver</b> a configuração do projeto e os registros técnicos (o que está ligado, qual versão, erros)</td><td><code>viewer</code> (Leitor) do projeto</td></tr>
+<tr><td>Aparelhos da IMCORPTEC (chaves públicas em <code>imperium-chaves</code>)</td><td><b>Pedir</b> cuidados: reiniciar, reconstruir, voltar versão, publicar versão, atualizar o cuidado, ajustar a quantidade de pessoas do contrato, incluir ou revogar aparelhos da nossa equipe — e, só com o problema à vista, voltar o banco a uma foto ou trocar a senha do banco</td><td>Nenhuma no Google: cada pedido é assinado com digital, vence em minutos e vale uma vez</td></tr>
+</table></div>
+<h3>O que a IMCORPTEC não consegue fazer</h3>
+<ol class="passos">
+<li><b>Ler o cofre</b> (senhas e chaves): nenhum acesso nosso inclui isso.</li>
+<li><b>Ler o banco ou as cópias do banco:</b> não temos senha do banco, e o Google, que por padrão deixaria o Leitor do projeto
+ler os depósitos, teve essa leitura <b>tirada de propósito</b> pela instalação.</li>
+<li><b>Entrar no sistema</b> sem você nos colocar em Pessoas — e, colocados, só como "Só olha".</li>
+<li><b>Mudar qualquer coisa sem digital.</b> Pedido sem digital válida é recusado e registrado, com recibo, na sua conta.</li>
+<li><b>Mexer nos seus dados com a casa saudável.</b> Os pedidos que tocam nos dados (voltar o banco a uma foto, trocar a
+senha do banco) só passam se o próprio cuidado automático estiver vendo o problema.</li>
+</ol>
+<p class="suave">Se a sua empresa usa regra de domínio no Google (só e-mails da empresa), a instalação abriu uma exceção só para
+a IMCORPTEC, só neste projeto, para que os acessos acima funcionem.</p></section>
+
+<section id="copias"><h2>6. Cópias e restauração</h2>
+<ol class="passos">
+<li><b>Todo dia, de madrugada:</b> o banco inteiro é copiado para o depósito da sua conta, em São Paulo.</li>
+<li><b>Quanto tempo fica:</b> todas as cópias dos últimos 35 dias, mais a última de cada um dos últimos 12 meses.</li>
+<li><b>Todo mês:</b> a última cópia é restaurada num banco descartável e conferida tabela por tabela; o tempo da restauração
+é medido e vai na revisão mensal. Cópia que não restaura não é cópia — por isso o ensaio.</li>
+<li><b>Antes de qualquer conserto no banco:</b> uma foto dele — assim dá para voltar ao ponto anterior.</li>
+<li><b>Sem depender de ninguém:</b> o banco é um PostgreSQL comum na sua conta do Neon; você pode exportar os dados quando
+quiser.</li>
+</ol>
+<p class="suave">Se a cópia do dia falhar, o cuidado tenta de novo; passando de 2 dias sem cópia boa, a nossa equipe é chamada.</p></section>
+
+<section id="seguranca"><h2>7. Por que é seguro</h2>
+<ol class="passos">
+<li><b>Ninguém entra sem login do Google</b> — e o login só vale para quem está em Pessoas.</li>
+<li><b>Todo pedido da IMCORPTEC precisa de digital.</b> Só aparelhos que você autorizou na instalação conseguem pedir
+cuidados. Pedido sem digital válida é recusado e registrado.</li>
+<li><b>Versão nova com problema não fica no ar.</b> Se não passar na verificação, a casa volta sozinha para a anterior.</li>
+<li><b>Foto antes de mexer nos dados.</b> Qualquer conserto no banco começa com uma foto dele.</li>
+<li><b>Nenhum depósito pode virar público</b>, nem por clique errado: a instalação travou o acesso público em todos.</li>
+<li><b>Se a IMCORPTEC fosse invadida</b>, o invasor não conseguiria nada aqui: sem digital nenhum pedido é aceito, e não
+existe senha da sua casa guardada com a gente.</li>
+</ol></section>
+
+<section id="custos"><h2>8. Quanto custa e quem cobra</h2>
+<ol class="passos">
+<li><b>Google e Neon cobram direto de você</b>, sem intermediário, pelo uso da casa. Numa casa típica, poucos reais por mês.</li>
+<li><b>O sistema dorme quando ninguém usa</b>: sem visitas e sem trabalho de fundo, o Google não cobra processamento.</li>
+<li><b>Alerta de gasto:</b> a instalação criou um aviso de R$ 60/mês. Se ele chegar, algo mudou — fale com a IMCORPTEC.</li>
+<li><b>O serviço da IMCORPTEC</b> (construir, publicar e cuidar) é cobrado à parte, conforme o contrato.</li>
+</ol></section>
+
+<section id="lgpd"><h2>9. Seus dados e a LGPD</h2>
+<ol class="passos">
+<li><b>A sua empresa é a controladora:</b> decide quais dados guardar, para quê e por quanto tempo.</li>
+<li><b>A IMCORPTEC é operadora:</b> constrói e cuida do sistema em nome de vocês, sem usar os dados para nada nosso.</li>
+<li><b>Quem mais toca na casa:</b> o Google (a nuvem, em São Paulo) e o Neon (o banco, em São Paulo), contratados na conta
+da sua empresa. A IMCORPTEC não guarda cópia dos dados.</li>
+<li><b>Incidente:</b> se algo puder ter afetado dados pessoais, a IMCORPTEC avisa a sua empresa assim que souber, com o que
+aconteceu e o que foi feito. Comunicar a ANPD e as pessoas afetadas é da controladora (em até 3 dias úteis) — e nós ajudamos.</li>
+<li><b>Pedidos de pessoas</b> ("quero ver ou apagar os meus dados") que chegarem à IMCORPTEC são repassados à sua empresa.</li>
+</ol></section>
+
+<section id="sair"><h2>10. Seus direitos e como sair</h2>
+<ol class="passos">
+<li><b>Propriedade:</b> a conta, a casa, o sistema instalado nela e todos os dados são da sua empresa.</li>
+<li><b>Transparência:</b> todo pedido da IMCORPTEC fica registrado, com recibo, dentro da sua própria conta.</li>
+<li><b>Sair quando quiser (é opcional):</b> um único comando, no Cloud Shell da sua conta, apaga tudo o que é da IMCORPTEC — o
+cuidado automático e qualquer acesso nosso — e confere que não sobrou nada. Ficam com você o sistema, o banco com todos os
+dados, as cópias e o registro de tudo o que foi feito. O passo a passo está no arquivo <code>SAIR.md</code> do repositório
+público da instalação (<code>imperium-casa</code>).</li>
+<li><b>Depois de sair,</b> ninguém mais vigia nem conserta a casa: passa a ser com a sua empresa.</li>
+</ol>
+<p class="suave" style="font-size:14px">Os detalhes comerciais (prazo, valores, suporte) estão no seu contrato.</p></section>
+<!--so:espera-->
+<section id="proximos"><h2>11. Próximos passos</h2>
+<ol class="passos">
+<li><b>Agora:</b> comece a lição de casa (seção 2). A casa já está sendo examinada e a IMCORPTEC já acompanha a saúde dela.</li>
+<li><b>Entrega:</b> a IMCORPTEC prepara o seu sistema e o publica aqui. Você não precisa instalar nada.</li>
+<li><b>Primeiro teste:</b> combinamos juntos um teste com os seus dados de verdade.</li>
+<li><b>Sua equipe:</b> você coloca as pessoas em Pessoas e elas começam a usar.</li>
+</ol></section><!--/so:espera-->
+
+<section id="duvidas"><h2>Dúvidas comuns</h2>
+<details><summary>E se a IMCORPTEC deixar de existir?</summary><p>A casa continua funcionando: ela é sua e roda na sua conta.
+Os seus dados nunca ficaram com a gente.</p></details>
+<details><summary>A IMCORPTEC consegue ver os meus dados?</summary><p>Não. Ela lê o mural de saúde (se a casa está bem), não o
+conteúdo. Dentro do sistema, só se você a colocar em Pessoas — e sempre como "Só olha".</p></details>
+<details><summary>Posso ver o que a IMCORPTEC fez na minha casa?</summary><p>Sim. Todo pedido fica registrado com recibo na sua
+própria conta, e a revisão mensal resume tudo. Se quiser, mostramos o histórico com você.</p></details>
+<details><summary>E se eu apagar algo da lista da seção 4 sem querer?</summary><p>Avise a IMCORPTEC. Os dados ficam no banco e
+nas cópias; o resto, a instalação refaz (ela pode rodar de novo e continua de onde parou).</p></details>
+<details><summary>Por que o Google me cobra?</summary><p>Porque a casa roda na sua conta: o Google cobra o processamento e o
+armazenamento, e o Neon cobra o banco. Nada passa pela IMCORPTEC.</p></details>
+<details><summary>E se aparecer alguma tela estranha?</summary><p>Tire um print e mande para a IMCORPTEC. Na maioria das vezes o
+cuidado automático já resolveu antes de você perceber.</p></details>
+<details><summary>O que é a Tessera que eu mandei?</summary><p>É o código de entrega da instalação. Não tem senha nenhuma: só diz à
+IMCORPTEC onde ler o mural de saúde da sua casa.</p></details>
+</section>
+<p style="text-align:center"><small>IMPERIUM · IMCORPTEC · versão {{versao}}</small></p>
+</main>
+<script>
+(function () {
+  var CHAVE = "casa-licao", marcas = {};
+  try { marcas = JSON.parse(localStorage.getItem(CHAVE) || "{}") || {}; } catch (e) { marcas = {}; }
+  var caixas = document.querySelectorAll("input[data-licao]");
+  function contar() {
+    var n = 0;
+    for (var i = 0; i < caixas.length; i++) if (caixas[i].checked) n++;
+    document.getElementById("feitas").textContent = n + " de " + caixas.length + " feitas";
+    document.getElementById("progresso").style.width = (100 * n / caixas.length) + "%";
+  }
+  for (var i = 0; i < caixas.length; i++) {
+    caixas[i].checked = marcas[caixas[i].getAttribute("data-licao")] === true;
+    caixas[i].addEventListener("change", function (ev) {
+      marcas[ev.target.getAttribute("data-licao")] = ev.target.checked;
+      try { localStorage.setItem(CHAVE, JSON.stringify(marcas)); } catch (e) { /* navegador sem memória: só não guarda */ }
+      contar();
+    });
+  }
+  contar();
+})();
+</script>
+</html>

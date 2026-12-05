@@ -160,6 +160,12 @@ def balde(pid, nome):
     if g("storage", "buckets", "describe", f"gs://{nome}", projeto=pid, checar=False).returncode:
         g("storage", "buckets", "create", f"gs://{nome}", f"--location={REG}", "--uniform-bucket-level-access", "--public-access-prevention",
           projeto=pid, tentativas=3)
+    # O Google dá a todo balde novo leitura ao papel "Leitor" do projeto — que é o da pessoa da IMCORPTEC que acompanha
+    # a casa. Aqui mora a CÓPIA DO BANCO (Arca): sem isto, "a IMCORPTEC não recebe cópia" seria falso (achado 04/12).
+    # Fora também em balde que já existia: rodar o instalador de novo conserta casa antiga.
+    for papel in ("roles/storage.legacyObjectReader", "roles/storage.legacyBucketReader"):
+        tirar("storage", "buckets", "remove-iam-policy-binding", f"gs://{nome}", f"--member=projectViewer:{pid}",
+              f"--role={papel}", projeto=pid)
 
 
 def papel_balde(pid, nome, membro, papel):

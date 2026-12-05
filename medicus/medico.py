@@ -211,7 +211,13 @@ ARCA_A_CADA = int(os.environ.get("ARCA_A_CADA_S", "86400"))
 ARCA_ATRASO = 2 * 86400 + 4 * 3600  # sem cópia boa há mais que isso: exame "copia" (chama a equipe)
 ARCA_TENTA_A_CADA = 3600  # tentativa que não copiou (falha ou verba): a próxima só 1 h depois
 ARCA_PARTE = 64 << 20  # bytes comprimidos por parte (a memória do job aguenta folgado)
-ARCA_TEMPO = 540  # s: a cópia cabe na ronda (a trava vale 15 min; a cabine acusa silêncio em 15 min)
+# 04/12: a cópia saiu da ronda (teto de 540 s ≈ 1,9 GB) para uma EXECUÇÃO PRÓPRIA deste job, disparada pela ronda
+ARCA_PRAZO = 20 * 3600  # s: prazo da execução própria (o Cloud Run aceita até 24 h; só cobra o tempo que ela roda)
+ARCA_TEMPO = 8 * 3600  # s: a cópia para aqui (sobra prazo para o ensaio de restauração, que leva ~2× a cópia)
+ARCA_RONDA, TRAVA_ARCA = "estado/arca_ronda.json", "trava/arca"  # arca_ronda.json é SÓ da ronda; arca.json é SÓ da execução
+ARCA_ENSAIO = "arca_ensaio_"  # prefixo do banco descartável do ensaio de restauração (nada mais no Neon começa assim)
+ARCA_ENSAIO_A_CADA = int(os.environ.get("ARCA_ENSAIO_A_CADA_S", str(30 * 86400)))
+ARCA_ENSAIO_FATOR = 3  # o banco descartável ocupa até 3× o CSV da cópia (tabelas + índices): é o que a guarda de espaço reserva
 ARCA_DIAS, ARCA_MESES = 35, 12
 ARCA_VERBA_GRATIS = NEON_GRATIS_TRAFEGO // 5  # plano grátis: a cópia gasta no máximo 1/5 do tráfego do mês
 FUSO_SP = dt.timezone(dt.timedelta(hours=-3))  # São Paulo (sem horário de verão desde 2019)
@@ -337,7 +343,7 @@ def _arca_retrato(c, gravar, carimbo_, anterior, cabe):
                     buf = io.BytesIO()
                     z = gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=1, mtime=0)
                 if time.time() - t0 > ARCA_TEMPO:
-                    raise TimeoutError(f"a cópia passou de {ARCA_TEMPO} s: o banco é grande demais para a cópia na ronda")
+                    raise TimeoutError(f"a cópia passou de {ARCA_TEMPO} s: o banco é grande demais para uma execução da Arca")
         z.close()
         parte(i, partes, buf)
         for s in t["sequencias"]:  # depois dos dados: o valor guardado é ≥ todo id copiado
@@ -603,8 +609,11 @@ def arca_cabe(est, agora, periodo):
 
 
 def arca_exame(est, agora):
-    """Pura. Sem cópia boa há mais de ARCA_ATRASO: 'copia' (a equipe resolve) — ou 'capacidade' (o cliente sobe o plano)
-    quando o que impede é o tráfego do plano grátis."""
+    """Pura. 'copia' (a equipe resolve) quando o último ENSAIO DE RESTAURAÇÃO falhou — cópia que não volta não é
+    cópia — ou quando não há cópia boa há mais de ARCA_ATRASO; 'capacidade' (o cliente sobe o plano) quando o que
+    impede a cópia é o tráfego do plano grátis."""
+    if (est.get("ensaio") or {}).get("ok") is False:
+        return {"copia"}
     base = est.get("ultima_ok") or est.get("desde")
     if base is None or agora - base <= ARCA_ATRASO:
         return set()
@@ -613,22 +622,144 @@ def arca_exame(est, agora):
 
 def exame_copia():
     est, _ = mem_ler(ARCA_ESTADO)
-    return arca_exame(est or {}, time.time())
+    meu, _ = mem_ler(ARCA_RONDA)  # disparo que nunca vira execução (imagem quebrada, permissão) também acende, pelo 'desde'
+    return arca_exame({**(meu or {}), **(est or {})}, time.time())
 
 
 def _iso_s(x):
     return dt.datetime.fromisoformat(str(x).replace("Z", "+00:00")).timestamp()
 
 
-def arca_ronda():
-    """Na ronda COMPLETA (o banco já está acordado): faz a cópia se é hora. Nunca derruba a ronda: falha vira registro
-    e, passado ARCA_ATRASO sem cópia boa, o exame 'copia' chama a equipe."""
-    agora = time.time()
+def arca_disparar():
+    """A execução própria da Arca, NESTE mesmo job, com prazo de horas. Argumento só o dono e este médico passam."""
+    url = f"{G.RUN}/projects/{G.PROJETO}/locations/{G.REGIAO}/jobs/{os.environ['CLOUD_RUN_JOB']}"
+    G.req("POST", f"{url}:run", {"overrides": {"containerOverrides": [{"args": ["arca"]}], "timeout": f"{ARCA_PRAZO}s"}})
+
+
+def arca_ronda(agora=None):
+    """Na ronda COMPLETA (banco já acordado): conta o que a Arca fez desde a última ronda — o veredito assinado continua
+    com um escritor só — e, se é hora, DISPARA a execução própria da Arca, sem esperar por ela. Nunca derruba a ronda."""
+    agora = agora or time.time()
     try:
-        est = mem_ler(ARCA_ESTADO)[0] or {"desde": agora}
-        if not arca_hora(est, agora):
-            return []
-        est["tentou"] = agora
+        est = mem_ler(ARCA_ESTADO)[0] or {}
+        meu = mem_ler(ARCA_RONDA)[0] or {"desde": agora}
+        antes = dict(meu)
+        novas = [a for a in est.get("avisos", []) if a["t"] > meu.get("relatou", 0)]
+        if novas:
+            meu["relatou"] = max(a["t"] for a in novas)
+        if arca_hora({**est, "tentou": max(est.get("tentou", -1e18), meu.get("disparou", -1e18))}, agora):
+            arca_disparar()
+            meu["disparou"] = agora
+            diario("ARCA_DISPAROU")
+        if meu != antes:
+            mem_gravar(ARCA_RONDA, meu)
+        return [a["texto"] for a in novas]
+    except Exception as e:  # noqa: BLE001
+        diario("ARCA_DISPARO_FALHOU", erro=f"{type(e).__name__}: {str(e)[:300]}")
+        return []
+
+
+def arca_ensaio_cabe(limite, usado, bytes_):
+    """Pura. O banco descartável do ensaio cabe no plano sem levar a casa ao aviso de capacidade? Plano sem teto: cabe."""
+    if not isinstance(limite, int) or limite <= 0:
+        return True
+    return isinstance(usado, int) and usado + ARCA_ENSAIO_FATOR * bytes_ <= LIMITE_CAPACIDADE * limite
+
+
+def _arca_apagar_banco(c, nome):
+    """Conexão fechada sai do servidor em milissegundos, não na hora; e o dono do banco não pode derrubar processo do app
+    (medido 04/12: 'permission denied to terminate process'). Espera elas saírem, depois apaga."""
+    for _ in range(60):
+        if not c.execute("SELECT count(*) FROM pg_stat_activity WHERE datname = %s", (nome,)).fetchone()[0]:
+            break
+        time.sleep(0.5)
+    c.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(nome)))
+
+
+def arca_ensaio(c, man, ler, abrir):
+    """ENSAIO DE RESTAURAÇÃO (04/12). A cópia volta inteira num banco DESCARTÁVEL ao lado do da casa, pelo MESMO
+    arca_voltar do desastre (confere md5 de cada parte, sha256 e impressão de cada tabela), e o banco é APAGADO —
+    sempre, até na falha; sobra de ensaio morto no meio sai antes. O tempo medido é o tempo real de voltar (RTO).
+    `c` = dono, no banco da casa; `abrir(banco) -> (dono, {papel: conexão})`. Devolve o resultado (ok True/False)."""
+    for (sobra,) in c.execute("SELECT datname FROM pg_database WHERE datname LIKE %s",
+                              (ARCA_ENSAIO.replace("_", "\\_") + "%",)).fetchall():
+        _arca_apagar_banco(c, sobra)
+    nome, t0, abertas = ARCA_ENSAIO + man["carimbo"], time.time(), []
+    c.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(nome)))
+    try:
+        dono, outros = abrir(nome)
+        abertas = [dono, *outros.values()]
+        linhas = arca_voltar(dono, man, ler, outros)
+        return {"ok": True, "carimbo": man["carimbo"], "segundos": round(time.time() - t0, 1), "tabelas": len(linhas),
+                "linhas": sum(linhas.values())}
+    except Exception as e:  # noqa: BLE001 — não voltou: é o achado do ensaio, não um erro do ensaio
+        return {"ok": False, "carimbo": man["carimbo"], "segundos": round(time.time() - t0, 1),
+                "erro": f"{type(e).__name__}: {str(e)[:200]}"}
+    finally:
+        for x in abertas:
+            x.close()
+        _arca_apagar_banco(c, nome)
+
+
+def arca_abrir(banco):
+    """Conexões no banco descartável: o dono (neon-admin) e o app — no Neon o dono não vira o app (medido 03/12)."""
+    def con(segredo):
+        return psycopg.connect(**(psycopg.conninfo.conninfo_to_dict(G.segredo(segredo)) | {"dbname": banco}),
+                               autocommit=True, connect_timeout=10)
+    dono = con("neon-admin")
+    try:
+        app = con(f"{CLIENTE}-db")
+    except BaseException:
+        dono.close()
+        raise
+    return dono, {app.info.user: app}
+
+
+def arca_ensaio_hora(est, agora):
+    """Pura. Ensaio de novo? Último ok: depois de ARCA_ENSAIO_A_CADA. Nunca houve, falhou ou não coube: na próxima."""
+    e = est.get("ensaio") or {}
+    return e.get("ok") is not True or agora - e.get("inicio", -1e18) >= ARCA_ENSAIO_A_CADA
+
+
+def _arca_aviso(est, agora, texto):
+    est["avisos"] = (est.get("avisos", []) + [{"t": agora, "texto": texto}])[-20:]
+
+
+def arca_ensaiar(est, proj, t0):
+    man = json.loads(G.ler(BUCKET, f"{ARCA}{est['ultima']}/manifesto.json")[0])
+    if not arca_ensaio_cabe(proj.get("branch_logical_size_limit_bytes"), branch_padrao().get("logical_size"), man["bytes"]):
+        diario("ARCA_ENSAIO_ADIADO", motivo="o banco descartável não cabe no plano")
+        return
+    if ARCA_PRAZO - (time.time() - t0) < max(1800, 2 * est.get("segundos", 0)):
+        diario("ARCA_ENSAIO_ADIADO", motivo="não cabe no prazo desta execução")
+        return
+    est["ensaio"] = {"inicio": time.time(), "carimbo": man["carimbo"]}
+    mem_gravar(ARCA_ESTADO, est)  # a execução morreu no meio? a próxima vê o ensaio sem fim e acusa
+    try:
+        with adm() as c:
+            r = arca_ensaio(c, man, lambda o: G.ler(BUCKET, o)[0], arca_abrir)
+    except Exception as e:  # noqa: BLE001
+        r = {"ok": False, "carimbo": man["carimbo"], "erro": f"{type(e).__name__}: {str(e)[:200]}"}
+    est["ensaio"] = {"inicio": est["ensaio"]["inicio"], "fim": time.time(), **r}
+    diario("ARCA_ENSAIO", **r)
+    if r["ok"]:
+        _arca_aviso(est, time.time(), f"ensaio de restauração: a cópia de {man['carimbo'][6:8]}/{man['carimbo'][4:6]} voltou "
+                    f"inteira e conferida num banco à parte ({r['tabelas']} tabelas, {r['linhas']} linhas, {r['segundos']:.0f} s)")
+
+
+def arca_executar(agora=None):
+    """A EXECUÇÃO PRÓPRIA da Arca (disparada pela ronda, ou pelo dono à mão), sob a trava da Arca: copia se mudou e,
+    uma vez por mês, ENSAIA a restauração. Só ela escreve estado/arca.json. Nunca levanta: falha vira registro e, passado
+    ARCA_ATRASO sem cópia boa (ou com o ensaio vermelho), o exame 'copia' chama a equipe."""
+    agora = agora or time.time()
+    est = mem_ler(ARCA_ESTADO)[0] or {"desde": agora}
+    e = est.get("ensaio") or {}
+    if e.get("inicio") and "ok" not in e:  # começou e não terminou: a execução morreu no meio do ensaio
+        est["ensaio"] = {**e, "ok": False, "erro": "o ensaio anterior não terminou (a execução morreu no meio)"}
+        diario("ARCA_ENSAIO_MORREU", carimbo=e.get("carimbo"))
+    est["tentou"] = agora
+    r, p = None, {}
+    try:
         p = np()["project"]
         gratis = str((p.get("owner") or {}).get("subscription_type", "")).startswith("free")
         periodo = (_iso_s(p["consumption_period_start"]), _iso_s(p["consumption_period_end"])) if gratis else (None, None)
@@ -638,33 +769,32 @@ def arca_ronda():
             r = arca_copiar(c, arca_gravar, carimbo(), anterior, lambda: not gratis or arca_cabe(est, agora, periodo))
     except Exception as e:  # noqa: BLE001
         diario("ARCA_FALHOU", erro=f"{type(e).__name__}: {str(e)[:300]}")
-        try:
-            est.update(falha=f"{type(e).__name__}: {str(e)[:200]}", motivo=None)
-            mem_gravar(ARCA_ESTADO, est)
-        except Exception:  # noqa: BLE001
-            pass
-        return []
-    saida = []
+        est.update(falha=f"{type(e).__name__}: {str(e)[:200]}", motivo=None)
     if r == "igual":
         est.update(ultima_ok=agora, motivo=None, falha=None)
-        diario("ARCA_IGUAL", ultima=ultima)
+        diario("ARCA_IGUAL", ultima=est.get("ultima"))
     elif r == "verba":
         est.update(motivo="verba", falha=None)
         diario("ARCA_ADIADA", motivo="tráfego do plano grátis")
-    else:
+    elif r is not None:
         lidos = (est.get("lidos_periodo", 0) if est.get("periodo") == periodo[0] else 0) + r["bytes"]
         est.update(ultima_ok=agora, ultima=r["carimbo"], bytes=r["bytes"], esquema=r["esquema"], impressao=r["impressao"],
-                   periodo=periodo[0], lidos_periodo=lidos, motivo=None, falha=None)
-        mb = sum(p["bytes"] for t in r["tabelas"] for p in t["partes"]) / 1e6
-        saida.append(f"cópia dos dados guardada fora do Neon ({len(r['tabelas'])} tabelas, {mb:.1f} MB)")
+                   periodo=periodo[0], lidos_periodo=lidos, motivo=None, falha=None, segundos=round(time.time() - agora))
+        mb = sum(p_["bytes"] for t in r["tabelas"] for p_ in t["partes"]) / 1e6
+        _arca_aviso(est, time.time(), f"cópia dos dados guardada fora do Neon ({len(r['tabelas'])} tabelas, {mb:.1f} MB)")
         diario("ARCA_COPIA", carimbo=r["carimbo"], tabelas=len(r["tabelas"]), bytes=r["bytes"])
+    try:
+        if r in ("igual",) or isinstance(r, dict):
+            if est.get("ultima") and arca_ensaio_hora(est, time.time()):
+                arca_ensaiar(est, p, agora)
+    except Exception as e:  # noqa: BLE001
+        diario("ARCA_ENSAIO_FALHOU", erro=f"{type(e).__name__}: {str(e)[:200]}")
     try:
         mem_gravar(ARCA_ESTADO, est)
         if n := arca_limpar(agora):
             diario("ARCA_LIMPOU", copias=n)
     except Exception as e:  # noqa: BLE001
         diario("ARCA_ESTADO_FALHOU", erro=f"{type(e).__name__}: {str(e)[:200]}")
-    return saida
 
 
 def branch_padrao():
@@ -1543,22 +1673,22 @@ def versao_no_ar():
 TRAVA, VALIDADE_TRAVA = "trava/ronda", 900
 
 
-def pegar_trava():
+def pegar_trava(trava=TRAVA, validade=VALIDADE_TRAVA):
     """Devolve um token se pegou a trava; None se outra ronda viva está trabalhando. Atômico no armazenamento."""
     tok = secrets.token_hex(8)
-    corpo = json.dumps({"token": tok, "ate": time.time() + VALIDADE_TRAVA}).encode()
-    if G.criar_se_novo(BUCKET, TRAVA, corpo):
+    corpo = json.dumps({"token": tok, "ate": time.time() + validade}).encode()
+    if G.criar_se_novo(BUCKET, trava, corpo):
         return tok
-    atual, ger = G.ler(BUCKET, TRAVA)
+    atual, ger = G.ler(BUCKET, trava)
     if atual is not None and json.loads(atual)["ate"] > time.time():
         return None  # outra ronda está viva
-    return tok if G.gravar_se(BUCKET, TRAVA, corpo, ger) else None  # trava vencida: assume (ou perde a corrida)
+    return tok if G.gravar_se(BUCKET, trava, corpo, ger) else None  # trava vencida: assume (ou perde a corrida)
 
 
-def soltar_trava(tok):
-    atual, _ = G.ler(BUCKET, TRAVA)
+def soltar_trava(tok, trava=TRAVA):
+    atual, _ = G.ler(BUCKET, trava)
     if atual is not None and json.loads(atual)["token"] == tok:
-        G.apagar(BUCKET, TRAVA)
+        G.apagar(BUCKET, trava)
 
 
 # ───────── veredito assinado no mural (o IMPERIUM só lê e confere) ─────────
@@ -1643,6 +1773,20 @@ if __name__ == "__main__":
         with adm() as c, psycopg.connect(G.segredo(f"{CLIENTE}-db"), autocommit=True, connect_timeout=10) as app:
             linhas = arca_voltar(c, man, lambda o: G.ler(BUCKET, o)[0], {PAPEL: app})
         print("ARCA_VOLTOU " + json.dumps({"carimbo": sys.argv[2], "tabelas": len(linhas), "linhas": sum(linhas.values())}), flush=True)
+        sys.exit(0)
+    if sys.argv[1:] == ["arca"]:  # execução própria da Arca: disparada pela ronda (só o dono e este médico passam argumento)
+        if desacoplada():  # a casa saiu da tutela: o médico da IMCORPTEC não faz mais nada aqui
+            diario("DESACOPLADA_PARADO")
+            sys.exit(0)
+        tok = pegar_trava(TRAVA_ARCA, ARCA_PRAZO + 600)
+        if tok is None:
+            diario("ARCA_PULADA", motivo="outra execução da Arca está trabalhando")
+        else:
+            try:
+                arca_executar()
+            finally:
+                soltar_trava(tok, TRAVA_ARCA)
+        print("RESULTADO " + json.dumps({"desfecho": "ARCA", "s": round(time.time() - t0, 1)}), flush=True)
         sys.exit(0)
     if sys.argv[1:] == ["sair"]:  # só o dono passa argumento: o sair.py pede a última limpeza antes de apagar o médico
         print("SAIR " + limpar_rastros(), flush=True)
