@@ -26,6 +26,8 @@ O Google pede um cartão para cobrar o uso (normalmente poucos dólares por mês
    [console.cloud.google.com/billing/create](https://console.cloud.google.com/billing/create)
 2. Se a empresa **já tem** faturamento no Google, pode pular este passo.
 
+Sem o cartão, o instalador para logo no começo — antes de criar qualquer coisa — e mostra este mesmo link.
+
 Quando terminar, volte aqui e clique em **Próximo**.
 
 ## Passo 2 — Conta no Neon (o banco de dados)
@@ -52,6 +54,8 @@ Ele vai perguntar 5 coisas:
 2. **Vai entrar alguém com e-mail de fora da sua empresa?** (Gmail, outra empresa ou a IMCORPTEC) —
    `s` ou `n`. **Na dúvida, responda `n`**: a sua equipe entra do mesmo jeito, e os de fora você libera depois,
    rodando o instalador de novo. Se responder `s`, siga o **Passo 4** quando ele pedir.
+   **Entrou com um Gmail** (conta sem empresa no Google)? Ele **não faz** esta pergunta: todo e-mail conta como
+   de fora, e o **Passo 4** é obrigatório.
 3. **A chave do Neon** — cole e aperte Enter. Ela **não aparece** na tela; é assim mesmo.
 4. **Autorizar os aparelhos da IMCORPTEC** — digite `s`.
 5. **E-mail da IMCORPTEC** — o que veio na mensagem que você recebeu.
@@ -68,7 +72,7 @@ novo: ele **continua de onde parou**, sem refazer nada.
 cd ~/imperium-casa && python3 instalar.py
 ```
 
-## Passo 4 — Login para e-mails de fora (só se respondeu `s`)
+## Passo 4 — Login para e-mails de fora (se respondeu `s`, ou se entrou com um Gmail)
 
 O Google só deixa entrar gente de fora da sua empresa se a sua casa tiver o **próprio login** registrado
 (o Google chama isso de "cliente OAuth"). É feito **uma vez só**, em uns 5 minutos. O instalador mostra os

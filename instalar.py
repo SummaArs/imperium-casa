@@ -645,6 +645,52 @@ def alarme_orcamento(pid, nome, reais=ORCAMENTO_REAIS):
     return valor, moeda
 
 
+SEM_FATURAMENTO = ("o seu Google ainda não tem uma conta de faturamento (o cartão)",
+                   "o Google só liga os serviços da casa com um cartão cadastrado (uso normal: poucos dólares por mês).\n"
+                   "   Cadastre o cartão aqui: https://console.cloud.google.com/billing/create\n"
+                   "   A empresa JÁ paga o Google Cloud? Peça ao administrador o papel \"Usuário da conta de faturamento\" "
+                   "(Billing Account User) para este e-mail.")
+
+
+def projeto_com_faturamento(est):
+    """Passo 1. O cartão é conferido ANTES de criar o projeto: conta sem faturamento para aqui, sem projeto órfão e
+    sem pergunta à toa (teste do Gustavo com um Gmail, 05/12: criava o projeto e só depois parava). Rodar de novo:
+    projeto com faturamento já ligado (até por outra pessoa) segue direto. Devolve o id do projeto."""
+    pid = est.get("projeto") or f"imperium-{est['nome']}-{secrets.token_hex(2)}"
+    existe = g("projects", "describe", pid, checar=False).returncode == 0
+    if existe and g("billing", "projects", "describe", pid, js=True, tentativas=3).get("billingEnabled"):
+        return pid
+    contas = g("billing", "accounts", "list", "--filter=open=true", js=True) or []
+    if not contas:
+        falha(*SEM_FATURAMENTO)
+    conta = contas[0]
+    if len(contas) > 1:
+        for i, c in enumerate(contas, 1):
+            print(f"   {i}. {c['displayName']}")
+        conta = contas[int(perguntar("Qual conta de faturamento usar? (número): ",
+                                     valida=lambda v: v.isdigit() and 1 <= int(v) <= len(contas))) - 1]
+    if not existe:
+        g("projects", "create", pid, f"--name=IMPERIUM {est['nome']}", tentativas=2)
+    est["projeto"] = pid
+    guardar(est["nome"], est)
+    g("billing", "projects", "link", pid, f"--billing-account={conta['name'].split('/')[-1]}", tentativas=3)
+    return pid
+
+
+def quem_entra(pid, ant):
+    """Vai entrar gente de FORA da empresa? Conta SEM organização do Google (ex.: Gmail) não pergunta: lá não existe
+    "a empresa", e o Google só tem login pronto para projeto DENTRO de organização (doc do IAP: sem ele a Central
+    responde 502 "Empty Google Account OAuth client ID(s)/secret(s)") — então o login próprio (Passo 4) é obrigatório.
+    Não conseguiu ler a organização (erro não é "sem organização"): pergunta, como sempre."""
+    anc = g("projects", "get-ancestors", pid, js=True, checar=False)
+    if isinstance(anc, list) and not any(a.get("type") == "organization" for a in anc):
+        print("   conta sem organização no Google (ex.: Gmail): todo e-mail conta como de fora,\n"
+              "   então mais adiante o instalador pede o LOGIN próprio da casa (Passo 4 do tutorial)")
+        return "s"
+    return perguntar("Vai entrar alguém com e-mail de FORA da sua empresa (Gmail, outra empresa, a IMCORPTEC)? [s/n]"
+                     + (f" (Enter = {ant}): " if ant else ": "), padrao=ant, valida=lambda v: v.lower() in ("s", "n")).lower()
+
+
 def com_login():
     """Conta ativa no gcloud, ANTES de perguntar ou criar qualquer coisa. Cloud Shell em aba nova (ou parado) abre sem
     login e o gcloud recusa tudo — ensaio2, 03/12: parou no passo 1 com a mensagem crua do Google. Sem login: faz o
@@ -670,36 +716,16 @@ def main():
     nome = perguntar("Nome curto da empresa (só letras minúsculas e números, ex.: padaria): ",
                      valida=lambda v: re.fullmatch(r"[a-z][a-z0-9]{2,14}", v) is not None)
     est = json.loads(estado_arq(nome).read_text()) if estado_arq(nome).exists() else {"nome": nome}
-    ant = est.get("fora")  # muda de ideia rodando de novo (Enter = mantém a resposta anterior)
-    fora = perguntar("Vai entrar alguém com e-mail de FORA da sua empresa (Gmail, outra empresa, a IMCORPTEC)? [s/n]"
-                     + (f" (Enter = {ant}): " if ant else ": "), padrao=ant, valida=lambda v: v.lower() in ("s", "n")).lower()
-    est["fora"] = fora
 
     passo(1, "projeto na sua conta Google + faturamento")
-    pid = est.get("projeto") or f"imperium-{nome}-{secrets.token_hex(2)}"
-    if g("projects", "describe", pid, checar=False).returncode:
-        g("projects", "create", pid, f"--name=IMPERIUM {nome}", tentativas=2)
-    est["projeto"] = pid
-    guardar(nome, est)
-    fat = g("billing", "projects", "describe", pid, js=True, tentativas=3)
-    if not fat.get("billingEnabled"):
-        contas = [c for c in g("billing", "accounts", "list", "--filter=open=true", js=True)]
-        if not contas:
-            falha("sua conta ainda não tem faturamento", "faça o passo 1 do tutorial e rode de novo")
-        if len(contas) > 1:
-            for i, c in enumerate(contas, 1):
-                print(f"   {i}. {c['displayName']}")
-            k = int(perguntar("Qual conta de faturamento usar? (número): ",
-                              valida=lambda v: v.isdigit() and 1 <= int(v) <= len(contas)))
-            conta = contas[k - 1]
-        else:
-            conta = contas[0]
-        g("billing", "projects", "link", pid, f"--billing-account={conta['name'].split('/')[-1]}", tentativas=3)
+    pid = projeto_com_faturamento(est)
     g("config", "set", "project", pid)
     print(f"   ok: {pid}")
 
     passo(2, "ligando os serviços do Google (pode levar 1–2 min)")
     g("services", "enable", "cloudresourcemanager.googleapis.com", projeto=pid, tentativas=3)  # para ler as regras
+    fora = est["fora"] = quem_entra(pid, est.get("fora"))  # muda de ideia rodando de novo (Enter = mantém a anterior)
+    guardar(nome, est)
     conferir_regras(pid)  # ANTES de ligar o resto e de criar qualquer coisa: o que barra, tudo de uma vez
     g("services", "enable", *SERVICOS, projeto=pid, tentativas=3)
     num = g("projects", "describe", pid, js=True)["projectNumber"]
