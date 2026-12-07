@@ -713,6 +713,13 @@ def projeto_com_faturamento(est):
     """Passo 1. O cartão é conferido ANTES de criar o projeto: conta sem faturamento para aqui, sem projeto órfão e
     sem pergunta à toa (teste do Gustavo com um Gmail, 05/12: criava o projeto e só depois parava). Rodar de novo:
     projeto com faturamento já ligado (até por outra pessoa) segue direto. Devolve o id do projeto."""
+    if est.get("projeto") and g("projects", "describe", est["projeto"], "--format=value(lifecycleState)",
+                                checar=False).stdout.strip() == "DELETE_REQUESTED":
+        # 07/12: a casa antiga com este nome foi apagada; o estado salvo apontava para projeto e banco que não existem mais
+        nome = est["nome"]
+        est.clear()
+        est["nome"] = nome
+        print("   a casa antiga com este nome foi apagada: começo uma nova do zero")
     pid = est.get("projeto") or f"imperium-{est['nome']}-{secrets.token_hex(2)}"
     existe = g("projects", "describe", pid, checar=False).returncode == 0
     if existe and g("billing", "projects", "describe", pid, js=True, tentativas=3).get("billingEnabled"):
