@@ -11,8 +11,13 @@ A casa (Domus) é sua. Sair é **opcional** e é **direito seu**, a qualquer mom
 | As cópias de segurança do banco | Os cofres, as contas de serviço e as imagens do cuidado |
 | As suas chaves (Neon, banco, Central) | **Qualquer** acesso da IMCORPTEC: pessoas `@imcorptec`, cabine e fábrica |
 | O registro de tudo o que foi feito na casa | A IMCORPTEC na tela **Pessoas** do sistema |
+| O escudo: trava contra apagar o projeto, lixeira de 90 dias, registros travados por 400 dias e o alarme | |
 
 Depois de sair, **ninguém mais vigia nem conserta** a casa: isso passa a ser responsabilidade da sua empresa.
+
+O projeto continua seu: para apagá-lo um dia, tire antes a trava (Gerenciador de recursos → Garantias de retenção, ou
+`gcloud alpha resource-manager liens list` e `... liens delete`). Os registros travados não podem ser apagados antes
+dos 400 dias, por ninguém: é o que faz deles uma prova.
 
 ## Como sair
 

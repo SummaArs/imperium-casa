@@ -19,10 +19,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import escudo  # 06/12: trava, lixeira 90 d, registros travados 400 d, alarme (mesma pasta)
+
 AQUI = pathlib.Path(__file__).resolve().parent
 REG = "southamerica-east1"  # São Paulo
 NEON = "https://console.neon.tech/api/v2"
-IMC = json.loads((AQUI / "imcorptec.json").read_text())
+# --ligar-max e --abrir-fora rodam no computador da IMCORPTEC, sem o pacote do cliente (que é quem traz o imcorptec.json)
+IMC = {} if sys.argv[1:2] in (["--ligar-max"], ["--abrir-fora"]) else json.loads((AQUI / "imcorptec.json").read_text())
 TOTAL = 10
 
 
@@ -423,7 +426,7 @@ def abrir_para_imcorptec(pid, fora):
     pol = g("resource-manager", "org-policies", "describe", "iam.allowedPolicyMemberDomains", "--effective",
             projeto=pid, js=True, checar=False)
     lp = (pol or {}).get("listPolicy", {}) if isinstance(pol, dict) else {}
-    nova = regra_dominio(lp, fora, IMC["cliente_google"])
+    nova = regra_dominio(lp, fora, IMC.get("cliente_google", ""))  # com "s" não usa
     if nova is None:
         print("   regra de domínio: nada a mudar")
         return fora
@@ -443,7 +446,7 @@ def abrir_para_imcorptec(pid, fora):
             print("   regra de domínio: exceção aberta SÓ neste projeto")
             return fora
         motivo = motivo_curto(r.stderr)
-    if depois_da_recusa(lp, fora, IMC["cliente_google"]) == "sem_fora":
+    if depois_da_recusa(lp, fora, IMC.get("cliente_google", "")) == "sem_fora":
         # escolha numerada, recomendada no Enter: "seguir? [s/n]" foi lido ao contrário no ensaio2 (03/12)
         print(f"""
    Liberar e-mails de FORA (Gmail, outras empresas) nesta casa precisa do administrador do Google da empresa
@@ -503,6 +506,33 @@ def oauth_proprio(pid, servico):
     perguntar("   Aperte Enter quando tiver salvo: ", padrao="ok")
 
 
+REAUT = {"method": "LOGIN", "maxAge": f"{12 * 3600}s", "policyType": "MINIMUM"}  # decisão do Gustavo (05/12): 12 h
+
+
+def porteiro_reautenticar(pid, num, servico):
+    """A cada 12 h o porteiro do Google pede o login de novo (quem tem chave de acesso no Google vê a digital).
+    Pela API com MÁSCARA, nunca pelo 'gcloud iap settings set': esse SUBSTITUI tudo (medido na ensaio2, 05/12:
+    gravar outro campo apagou a reautenticação) e apagaria o login próprio de quem entra com Gmail. Idempotente."""
+    nome = f"projects/{num}/iap_web/cloud_run-{REG}/services/{servico}"
+    corpo = json.dumps({"name": nome, "accessSettings": {"reauthSettings": REAUT}}).encode()
+    volta, erro = {}, ""
+    for i in range(4):  # porteiro recém-ligado leva um tempo para aceitar configuração
+        tok = g("auth", "print-access-token").stdout.strip()
+        rq = urllib.request.Request(
+            f"https://iap.googleapis.com/v1/{nome}:iapSettings?updateMask=iapSettings.accessSettings.reauthSettings",
+            data=corpo, method="PATCH", headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json",
+                                                "x-goog-user-project": pid})
+        try:
+            with urllib.request.urlopen(rq, timeout=60) as r:
+                volta = json.loads(r.read() or b"{}")
+            break
+        except urllib.error.HTTPError as e:
+            erro = f"{e.code}: {e.read().decode(errors='replace')[-300:]}"
+            time.sleep(15 * (i < 3))
+    if ((volta.get("accessSettings") or {}).get("reauthSettings") or {}) != REAUT:  # a verdade é o que o Google gravou
+        falha("não consegui ligar o 'login de novo a cada 12 h' no porteiro da Central", erro or json.dumps(volta)[:300])
+
+
 def pulso_env(pid, nome):
     """O que a Central precisa saber do PULSO (trabalho de fundo sem CPU sempre ligada). Função pura."""
     return {"FORMA_PULSO": "agenda", "FORMA_PULSO_JOB": f"projects/{pid}/locations/{REG}/jobs/pulsus-{nome}",
@@ -527,6 +557,32 @@ def conta_da_central(pid, nome, segredos):
     for s_ in segredos:
         papel_cofre(pid, s_, f"serviceAccount:{sa}", "roles/secretmanager.secretAccessor")
     return sa
+
+
+PAPEL_MAX, PERMISSAO_MAX = "imperiumMax", "aiplatform.endpoints.predict"
+
+
+def ligar_max(pid, nome):
+    """O Max (assistente) pergunta ao Gemini do Google Cloud da PRÓPRIA empresa: sem chave de ninguém (05/12/2026).
+    A conta da Central ganha um papel feito sob medida com UMA permissão — perguntar ao modelo (doc "access control"
+    do Vertex: "Make prompt requests → aiplatform.endpoints.predict") — e nada mais; papel que alguém alargou volta a
+    ter só ela. Opcional: regra da empresa que barra o Vertex NÃO para a casa — o Max responde só com o que a Central
+    sabe com certeza (modo símbolo). Devolve True se ligou."""
+    sa = f"serviceAccount:central-{nome}@{pid}.iam.gserviceaccount.com"
+    if g("services", "enable", "aiplatform.googleapis.com", projeto=pid, checar=False, tentativas=3).returncode:
+        print("   aviso: o Google não ligou o Gemini neste projeto (regra da empresa?). O Max responde sem IA.")
+        return False
+    atual = g("iam", "roles", "describe", PAPEL_MAX, projeto=pid, checar=False, js=True)
+    acao = "create" if not atual else "update" if atual.get("includedPermissions") != [PERMISSAO_MAX] else None
+    if acao and g("iam", "roles", acao, PAPEL_MAX, "--title=Max: perguntar ao Gemini", f"--permissions={PERMISSAO_MAX}",
+                  *(["--stage=GA"] if acao == "create" else []), projeto=pid, checar=False).returncode:
+        print("   aviso: não consegui criar o papel do Max. O Max responde sem IA.")
+        return False
+    if g("projects", "add-iam-policy-binding", pid, f"--member={sa}", f"--role=projects/{pid}/roles/{PAPEL_MAX}",
+         "--condition=None", "--format=none", checar=False, tentativas=4).returncode:
+        print("   aviso: não consegui dar o papel do Max à Central. O Max responde sem IA.")
+        return False
+    return True
 
 
 def fechar_depois_de_construir(pid, computa):
@@ -648,8 +704,9 @@ def alarme_orcamento(pid, nome, reais=ORCAMENTO_REAIS):
 SEM_FATURAMENTO = ("o seu Google ainda não tem uma conta de faturamento (o cartão)",
                    "o Google só liga os serviços da casa com um cartão cadastrado (uso normal: poucos dólares por mês).\n"
                    "   Cadastre o cartão aqui: https://console.cloud.google.com/billing/create\n"
-                   "   A empresa JÁ paga o Google Cloud? Peça ao administrador o papel \"Usuário da conta de faturamento\" "
-                   "(Billing Account User) para este e-mail.")
+                   "   A empresa JÁ paga o Google Cloud? Peça a quem administra a cobrança 2 papéis para este e-mail, na\n"
+                   "   conta de faturamento: Billing Account User (liga o projeto) e Billing Account Costs Manager (cria o\n"
+                   "   alarme de gasto da casa — só o primeiro e a instalação para no meio).")
 
 
 def projeto_com_faturamento(est):
@@ -712,7 +769,7 @@ def com_login():
 
 def main():
     print("═" * 60 + "\n  IMPERIUM — Fundatio: a sua Domus (casa) em uns 10 minutos\n" + "═" * 60)
-    com_login()
+    conta = com_login()
     nome = perguntar("Nome curto da empresa (só letras minúsculas e números, ex.: padaria): ",
                      valida=lambda v: re.fullmatch(r"[a-z][a-z0-9]{2,14}", v) is not None)
     est = json.loads(estado_arq(nome).read_text()) if estado_arq(nome).exists() else {"nome": nome}
@@ -806,6 +863,7 @@ def main():
     dono = g("config", "get-value", "account").stdout.strip().lower()
     url = f"https://{servico}-{num}.{REG}.run.app"
     central = conta_da_central(pid, nome, (f"{nome}-db", "central-chave"))
+    ligar_max(pid, nome)
     # O MESMO modelo das Centrais da Forma: a Central de verdade chega depois só trocando a imagem (entrega assinada)
     env = {"FORMA_PORTEIRO": "iap", "FORMA_IAP_AUD": f"/projects/{num}/locations/{REG}/services/{servico}",
            "FORMA_ADMINS": dono, "FORMA_MEDICO": medico, "NEOTASS_WORKER": "on", "PUBLIC_APP_URL": url,
@@ -903,7 +961,8 @@ def main():
     print("   Entra só quem você puser em Pessoas, dentro da licença do contrato.")
     if fora == "s":
         oauth_proprio(pid, servico)
-    print("   ok")
+    porteiro_reautenticar(pid, num, servico)  # DEPOIS do login próprio: o 'set' dele substitui tudo
+    print("   ok: login do Google pedido de novo a cada 12 h")
 
     passo(10, "primeira verificação completa da casa (2–3 min)")
     g("run", "jobs", "execute", job, "--args=preparar", f"--region={REG}", "--wait", projeto=pid, tentativas=3,
@@ -926,6 +985,14 @@ def main():
     ver = json.loads(json.loads(g("storage", "cat", f"gs://{mural}/{nome}.json", projeto=pid).stdout)["corpo"])
     if ver["desfecho"] != "RESOLVIDO":
         falha("a primeira verificação achou um problema", f"veredito: {ver['desfecho']} {ver['vermelhos']}")
+    # 06/12 ESCUDO (o cliente primeiro): se um dia alguém entrar para destruir, nada se perde e o rastro fica.
+    # Por último: todos os baldes já existem.
+    try:
+        escudo.aplicar(pid, True, [conta])
+    except SystemExit as e:
+        falha("o escudo da casa não ficou completo", str(e))
+    print("   ok: escudo — trava contra apagar o projeto, lixeira de 90 dias, registros travados por 400 dias e alarme\n"
+          f"       de adulteração por e-mail para {conta}")
     codigo = "IMPERIUM1." + base64.urlsafe_b64encode(json.dumps({
         "nome": nome, "projeto": pid, "regiao": REG, "mural": mural, "caixa": caixa, "job": job,
         "medico_pub": pub}, separators=(",", ":")).encode()).decode()
@@ -964,6 +1031,25 @@ if __name__ == "__main__":
                     and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,21}", sys.argv[3])):
                 falha("uso: python3 instalar.py --separar-central PROJETO NOME", "ex.: imperium-acme-1a2b acme")
             separar_central(*sys.argv[2:4])
+        elif sys.argv[1:2] == ["--ligar-max"]:  # casa instalada antes de 05/12: o Max nasceu depois dela (achado 06/12, ensaio)
+            if not (len(sys.argv) == 4 and re.fullmatch(r"[a-z][a-z0-9-]{5,29}", sys.argv[2])
+                    and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,21}", sys.argv[3])):
+                falha("uso: python3 instalar.py --ligar-max PROJETO NOME", "ex.: imperium-acme-1a2b acme")
+            print("   Max ligado: a Central já pergunta ao Gemini (vale na hora; sem publicar nada)." if ligar_max(*sys.argv[2:4])
+                  else "   o Max segue respondendo sem IA (motivo acima).")
+        elif sys.argv[1:2] == ["--abrir-fora"]:  # (06/12, Gustavo) e-mail de FORA numa casa já instalada, sem refazer tudo
+            if not (len(sys.argv) == 4 and re.fullmatch(r"[a-z][a-z0-9-]{5,29}", sys.argv[2])
+                    and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,21}", sys.argv[3])):
+                falha("uso: python3 instalar.py --abrir-fora PROJETO NOME", "ex.: imperium-acme-1a2b acme")
+            pid, nome = sys.argv[2:4]
+            print("   1/3 regra de domínio: exceção SÓ neste projeto (o resto da empresa continua como está)")
+            if abrir_para_imcorptec(pid, "s") != "s":
+                falha("e-mails de fora continuam fechados nesta casa", "rode de novo quando o administrador liberar")
+            print("   2/3 login próprio da casa (o Google exige para quem não é da organização)")
+            oauth_proprio(pid, f"central-{nome}")
+            print("   3/3 o porteiro volta a pedir o login a cada 12 h")
+            porteiro_reautenticar(pid, g("projects", "describe", pid, js=True)["projectNumber"], f"central-{nome}")
+            print("\n✅ pronto: agora é só pôr o e-mail (Gmail, outra empresa) em Pessoas e acessos, dentro da licença.")
         else:
             main()
     except KeyboardInterrupt:
